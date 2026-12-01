@@ -12,8 +12,7 @@ pub fn save_config_at(mgr: &ManagerWindow, idx: usize) {
     let is_selected = *mgr.selected_idx.borrow() == Some(idx);
 
     if is_selected {
-        if let Some(mut mf) = mgr.current_managed.borrow().clone() {
-            mf.sync_from_entries(&to_save.entries);
+        if let Some(mf) = mgr.current_managed.borrow().clone() {
             mf.apply_to_entries(&mut to_save.entries, is_global);
         }
     } else {

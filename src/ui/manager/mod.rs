@@ -13,6 +13,8 @@ use libadwaita as adw;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+type RefreshCallback = Rc<dyn Fn()>;
+
 #[derive(Clone)]
 pub struct ManagerWindow {
     pub(super) window: adw::ApplicationWindow,
@@ -30,7 +32,7 @@ pub struct ManagerWindow {
     pub(super) on_launch: Option<Rc<dyn Fn()>>,
     pub(super) launching_app_id: Option<String>,
     pub(super) sidebar_dirty_labels: Rc<RefCell<Vec<gtk4::Label>>>,
-    pub(super) inherited_env_expanded: Rc<RefCell<bool>>,
+    pub(super) env_managed_refresh: Rc<RefCell<Option<RefreshCallback>>>,
     pub(super) force_close: Rc<RefCell<bool>>,
 }
 
@@ -72,7 +74,7 @@ impl ManagerWindow {
         let selected_idx = Rc::new(RefCell::new(None));
         let current_managed = Rc::new(RefCell::new(None));
         let sidebar_dirty_labels = Rc::new(RefCell::new(Vec::new()));
-        let inherited_env_expanded = Rc::new(RefCell::new(false));
+        let env_managed_refresh = Rc::new(RefCell::new(None));
         let force_close = Rc::new(RefCell::new(false));
 
         let window = adw::ApplicationWindow::builder()
@@ -235,7 +237,7 @@ impl ManagerWindow {
             on_launch,
             launching_app_id,
             sidebar_dirty_labels,
-            inherited_env_expanded,
+            env_managed_refresh,
             force_close,
         };
 
@@ -416,7 +418,7 @@ impl ManagerWindow {
         };
         let is_global = cfg.id == "global";
         let managed = ManagedFeatures::extract(&cfg.entries, is_global);
-        cfg.entries.retain(|e| !ManagedFeatures::is_managed_key(e.key.trim()));
+        cfg.entries.retain(|e| e.is_custom_entry());
         *self.current_managed.borrow_mut() = Some(managed);
     }
 
@@ -426,8 +428,7 @@ impl ManagerWindow {
             let mut configs = self.configs.borrow_mut();
             if let Some(cfg) = configs.get_mut(prev_idx) {
                 let is_prev_global = cfg.id == "global";
-                if let Some(mut mf) = self.current_managed.borrow().clone() {
-                    mf.sync_from_entries(&cfg.entries);
+                if let Some(mf) = self.current_managed.borrow().clone() {
                     mf.apply_to_entries(&mut cfg.entries, is_prev_global);
                 }
             }
@@ -447,7 +448,6 @@ impl ManagerWindow {
 
         // Flush current managed features to previously selected config if needed
         self.flush_selected_managed();
-        *self.inherited_env_expanded.borrow_mut() = false;
 
         *self.selected_idx.borrow_mut() = Some(idx);
         self.activate_config_managed(idx);
@@ -462,6 +462,7 @@ impl ManagerWindow {
     }
 
     pub(super) fn render_editor(&self, idx: usize) {
+        *self.env_managed_refresh.borrow_mut() = None;
         while let Some(child) = self.content_box.first_child() {
             self.content_box.remove(&child);
         }
@@ -477,6 +478,9 @@ impl ManagerWindow {
     }
 
     pub(super) fn update_dirty_state(&self) {
+        if let Some(refresh) = self.env_managed_refresh.borrow().as_ref().cloned() {
+            refresh();
+        }
         state::update_dirty_state(self);
     }
 

@@ -3,15 +3,15 @@ use crate::config::EnvEntry;
 use gtk4::prelude::*;
 
 pub fn are_entries_equal(a: &[EnvEntry], b: &[EnvEntry]) -> bool {
-    let normalize = |entries: &[EnvEntry]| -> Vec<(String, String, bool)> {
-        let mut normalized: Vec<(String, String, bool)> = entries
+    let normalize = |entries: &[EnvEntry]| -> Vec<(String, String, bool, bool)> {
+        let mut normalized: Vec<(String, String, bool, bool)> = entries
             .iter()
             .filter_map(|e| {
                 let k = e.key.trim();
                 if k.is_empty() {
                     None
                 } else {
-                    Some((k.to_string(), e.value.trim().to_string(), e.enabled))
+                    Some((k.to_string(), e.value.trim().to_string(), e.enabled, e.is_custom))
                 }
             })
             .collect();
@@ -27,9 +27,7 @@ pub fn merge_managed_entries(
     is_global: bool,
 ) -> Vec<EnvEntry> {
     let mut entries = custom_entries.to_vec();
-    let mut mf = managed.clone();
-    mf.sync_from_entries(&entries);
-    mf.apply_to_entries(&mut entries, is_global);
+    managed.apply_to_entries(&mut entries, is_global);
     entries.retain(|e| !e.key.trim().is_empty());
     entries
 }
@@ -182,6 +180,7 @@ mod tests {
             key: key.to_string(),
             value: value.to_string(),
             enabled,
+            is_custom: true,
             comment_above: None,
         }
     }
@@ -251,9 +250,20 @@ mod tests {
         mf.gamemode = FeatureState::Enabled(String::new());
         assert!(are_entries_equal(&merge_managed_entries(&custom, &mf, false), &disk));
 
-        // 6. Manually typing a managed key in the custom table is absorbed via sync_from_entries.
-        custom.push(entry("MANGOHUD", "1", true));
-        assert!(!are_entries_equal(&merge_managed_entries(&custom, &mf, false), &disk));
+        // 6. Manually typing a managed key in the custom table overrides it and marks the config dirty.
+        custom.push(entry("MANGOHUD", "0", true));
+        let with_custom_override = merge_managed_entries(&custom, &mf, false);
+        assert!(!are_entries_equal(&with_custom_override, &disk));
+        assert!(
+            with_custom_override
+                .iter()
+                .any(|e| e.is_custom && e.key == "MANGOHUD" && e.value == "0")
+        );
+        assert!(
+            with_custom_override
+                .iter()
+                .any(|e| !e.is_custom && e.key == "NEUTRON_USE_GAMEMODE" && e.value == "1")
+        );
     }
 
     #[test]

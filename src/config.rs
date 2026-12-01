@@ -8,7 +8,30 @@ pub struct EnvEntry {
     pub key: String,
     pub value: String,
     pub enabled: bool,
+    pub is_custom: bool,
     pub comment_above: Option<String>,
+}
+
+impl EnvEntry {
+    pub fn is_custom_entry(&self) -> bool {
+        let k = self.key.trim();
+        !k.starts_with("NEUTRON_") && (self.is_custom || !ManagedFeatures::is_managed_key(k))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedCategory {
+    Wrapper,
+    ManagedConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedEnvVar {
+    pub key: String,
+    pub value: String,
+    pub source: String,
+    pub category: ManagedCategory,
+    pub from_game_override: bool,
 }
 
 fn is_valid_env_key(key: &str) -> bool {
@@ -31,7 +54,7 @@ fn parse_env_value(raw_val: &str) -> String {
     val.trim_matches(|c| c == '\'' || c == '"').to_string()
 }
 
-fn parse_disabled_env_line(trimmed: &str) -> Option<EnvEntry> {
+fn parse_disabled_env_line(trimmed: &str, in_custom_section: bool) -> Option<EnvEntry> {
     let after_hash = trimmed.strip_prefix('#')?;
     if after_hash.starts_with('#') {
         return None;
@@ -39,13 +62,17 @@ fn parse_disabled_env_line(trimmed: &str) -> Option<EnvEntry> {
     let candidate = after_hash.trim_start();
     let var_line = candidate.strip_prefix("export ").unwrap_or(candidate).trim_start();
     let (raw_key, raw_val) = var_line.split_once('=')?;
-    if !is_valid_env_key(raw_key) || ManagedFeatures::is_managed_key(raw_key) {
+    if !is_valid_env_key(raw_key) || raw_key.starts_with("NEUTRON_") {
+        return None;
+    }
+    if !in_custom_section && ManagedFeatures::is_managed_key(raw_key) {
         return None;
     }
     Some(EnvEntry {
         key: raw_key.to_string(),
         value: parse_env_value(raw_val),
         enabled: false,
+        is_custom: true,
         comment_above: None,
     })
 }
@@ -307,6 +334,239 @@ pub fn compute_shader_cache_envvars(mb_str: &str, vendor: GpuVendor) -> Vec<(&'s
     }
 }
 
+pub fn compute_managed_envvars_with<F>(
+    global_mf: &ManagedFeatures,
+    game_mf: Option<&ManagedFeatures>,
+    vendor: GpuVendor,
+    vram_fn: F,
+    physical_cpus: &[usize],
+) -> Vec<ManagedEnvVar>
+where
+    F: Fn(&str, GpuVendor) -> Vec<(&'static str, String)>,
+{
+    let mut vars = Vec::new();
+    let is_game = game_mf.is_some();
+
+    let push_var = |vars: &mut Vec<ManagedEnvVar>,
+                    key: &str,
+                    value: String,
+                    label: &str,
+                    category: ManagedCategory,
+                    from_game: bool| {
+        let source = if !is_game {
+            label.to_string()
+        } else if from_game {
+            format!("{} (Game override)", label)
+        } else {
+            format!("{} (Global)", label)
+        };
+        vars.push(ManagedEnvVar {
+            key: key.to_string(),
+            value,
+            source,
+            category,
+            from_game_override: from_game,
+        });
+    };
+
+    // 1. MangoHud
+    let (mangohud, mangohud_from_game) = match game_mf.map(|g| &g.mangohud) {
+        Some(m) if !matches!(m, FeatureState::Inherit) => (m, true),
+        _ => (&global_mf.mangohud, false),
+    };
+    if let FeatureState::Enabled(cfg) = mangohud {
+        if !cfg.trim().is_empty() {
+            push_var(
+                &mut vars,
+                "MANGOHUD_CONFIG",
+                cfg.trim().to_string(),
+                "MangoHud",
+                ManagedCategory::Wrapper,
+                mangohud_from_game,
+            );
+        }
+    }
+
+    // 2. GameScope
+    let (gamescope, gamescope_from_game) = match game_mf.map(|g| &g.gamescope) {
+        Some(m) if !matches!(m, FeatureState::Inherit) => (m, true),
+        _ => (&global_mf.gamescope, false),
+    };
+    if gamescope.is_enabled() {
+        push_var(
+            &mut vars,
+            "ENABLE_GAMESCOPE_WSI",
+            "1".to_string(),
+            "GameScope",
+            ManagedCategory::Wrapper,
+            gamescope_from_game,
+        );
+    }
+
+    // 3. Disable SMT
+    let (disable_smt, smt_from_game) = match game_mf.map(|g| &g.disable_smt) {
+        Some(m) if !matches!(m, FeatureState::Inherit) => (m, true),
+        _ => (&global_mf.disable_smt, false),
+    };
+    if disable_smt.is_enabled() && !physical_cpus.is_empty() {
+        let count = physical_cpus.len();
+        let cpus_str = physical_cpus
+            .iter()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        push_var(
+            &mut vars,
+            "WINE_CPU_TOPOLOGY",
+            format!("{}:{}", count, cpus_str),
+            "Disable SMT",
+            ManagedCategory::Wrapper,
+            smt_from_game,
+        );
+    }
+
+    // 4. Reserve VRAM headroom
+    let (vram, vram_from_game) = match game_mf.map(|g| &g.reserve_vram) {
+        Some(m) if !matches!(m, FeatureState::Inherit) => (m, true),
+        _ => (&global_mf.reserve_vram, false),
+    };
+    if let FeatureState::Enabled(mb_str) = vram {
+        for (k, v) in vram_fn(mb_str, vendor) {
+            push_var(
+                &mut vars,
+                k,
+                v,
+                "Reserve VRAM headroom",
+                ManagedCategory::ManagedConfig,
+                vram_from_game,
+            );
+        }
+    }
+
+    // 5. Shader cache size
+    let (shader, shader_from_game) = match game_mf.map(|g| &g.shader_cache_size) {
+        Some(m) if !matches!(m, FeatureState::Inherit) => (m, true),
+        _ => (&global_mf.shader_cache_size, false),
+    };
+    match shader {
+        FeatureState::Enabled(mb_str) => {
+            for (k, v) in compute_shader_cache_envvars(mb_str, vendor) {
+                push_var(
+                    &mut vars,
+                    k,
+                    v,
+                    "Shader cache size",
+                    ManagedCategory::ManagedConfig,
+                    shader_from_game,
+                );
+            }
+        }
+        FeatureState::Disabled => {
+            for (k, v) in compute_shader_cache_envvars("0", vendor) {
+                push_var(
+                    &mut vars,
+                    k,
+                    v,
+                    "Shader cache size",
+                    ManagedCategory::ManagedConfig,
+                    shader_from_game,
+                );
+            }
+        }
+        FeatureState::Inherit => {}
+    }
+
+    // 6. DLSS overrides
+    let (dlss, dlss_from_game) = match game_mf.and_then(|g| g.dlss.as_ref()) {
+        Some(d) => (Some(d), true),
+        None => (global_mf.dlss.as_ref(), false),
+    };
+    if let Some(dlss) = dlss {
+        if dlss.upgrade {
+            push_var(
+                &mut vars,
+                "PROTON_DLSS_UPGRADE",
+                "1".to_string(),
+                "DLSS overrides (DLSS upgrade)",
+                ManagedCategory::ManagedConfig,
+                dlss_from_game,
+            );
+        }
+        if dlss.indicator {
+            push_var(
+                &mut vars,
+                "DXVK_NVAPI_SET_NGX_DEBUG_OPTIONS",
+                "DLSSIndicator=1024,DLSSGIndicator=2".to_string(),
+                "DLSS overrides (DLSS indicator)",
+                ManagedCategory::ManagedConfig,
+                dlss_from_game,
+            );
+        }
+        if !dlss.super_resolution.is_empty() {
+            push_var(
+                &mut vars,
+                "DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE",
+                "on".to_string(),
+                "DLSS overrides (Super Resolution)",
+                ManagedCategory::ManagedConfig,
+                dlss_from_game,
+            );
+            push_var(
+                &mut vars,
+                "DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION",
+                dlss.super_resolution.clone(),
+                "DLSS overrides (Super Resolution)",
+                ManagedCategory::ManagedConfig,
+                dlss_from_game,
+            );
+        }
+        if !dlss.ray_reconstruction.is_empty() {
+            push_var(
+                &mut vars,
+                "DXVK_NVAPI_DRS_NGX_DLSS_RR_OVERRIDE",
+                "on".to_string(),
+                "DLSS overrides (Ray Reconstruction)",
+                ManagedCategory::ManagedConfig,
+                dlss_from_game,
+            );
+            push_var(
+                &mut vars,
+                "DXVK_NVAPI_DRS_NGX_DLSS_RR_OVERRIDE_RENDER_PRESET_SELECTION",
+                dlss.ray_reconstruction.clone(),
+                "DLSS overrides (Ray Reconstruction)",
+                ManagedCategory::ManagedConfig,
+                dlss_from_game,
+            );
+        }
+        if !dlss.frame_generation.is_empty() {
+            push_var(
+                &mut vars,
+                "DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE",
+                "on".to_string(),
+                "DLSS overrides (Frame Generation)",
+                ManagedCategory::ManagedConfig,
+                dlss_from_game,
+            );
+            push_var(
+                &mut vars,
+                "DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION",
+                dlss.frame_generation.clone(),
+                "DLSS overrides (Frame Generation)",
+                ManagedCategory::ManagedConfig,
+                dlss_from_game,
+            );
+        }
+    }
+
+    vars
+}
+
+pub fn compute_managed_envvars(global_mf: &ManagedFeatures, game_mf: Option<&ManagedFeatures>) -> Vec<ManagedEnvVar> {
+    let vendor = detect_gpu_vendor();
+    let physical_cpus = get_physical_cpu_ids();
+    compute_managed_envvars_with(global_mf, game_mf, vendor, compute_vram_envvars, &physical_cpus)
+}
+
 pub fn compute_effective_envvars(app_id: &str) -> Vec<(String, String)> {
     compute_effective_envvars_from_dir(&get_config_dir(), app_id)
 }
@@ -320,158 +580,48 @@ pub fn compute_effective_envvars_from_dir(config_dir: &Path, app_id: &str) -> Ve
         None
     };
 
-    let mut env_map = std::collections::BTreeMap::<String, String>::new();
-
-    // 1. Custom envvars from global.env
-    if let Some(cfg) = &global_cfg {
-        for entry in &cfg.entries {
-            if !entry.enabled {
-                continue;
-            }
-            let k = entry.key.trim();
-            if !k.is_empty() && !ManagedFeatures::is_managed_key(k) && !k.starts_with("NEUTRON_") {
-                env_map.insert(k.to_string(), entry.value.clone());
-            }
-        }
-    }
-
-    // 2. Custom envvars from game config (overriding global)
-    if let Some(cfg) = &game_cfg {
-        for entry in &cfg.entries {
-            if !entry.enabled {
-                continue;
-            }
-            let k = entry.key.trim();
-            if !k.is_empty() && !ManagedFeatures::is_managed_key(k) && !k.starts_with("NEUTRON_") {
-                env_map.insert(k.to_string(), entry.value.clone());
-            }
-        }
-    }
-
-    // 3. Managed features
     let global_mf = global_cfg
         .as_ref()
         .map(|c| ManagedFeatures::extract(&c.entries, true))
         .unwrap_or_else(|| ManagedFeatures::extract(&[], true));
     let game_mf = game_cfg.as_ref().map(|c| ManagedFeatures::extract(&c.entries, false));
+    let managed_vars = compute_managed_envvars(&global_mf, game_mf.as_ref());
 
-    // MangoHud
-    let mangohud = game_mf
-        .as_ref()
-        .map(|g| &g.mangohud)
-        .filter(|m| !matches!(m, FeatureState::Inherit))
-        .unwrap_or(&global_mf.mangohud);
-    match mangohud {
-        FeatureState::Enabled(cfg) => {
-            env_map.insert("MANGOHUD".to_string(), "1".to_string());
-            if !cfg.trim().is_empty() {
-                env_map.insert("MANGOHUD_CONFIG".to_string(), cfg.trim().to_string());
+    let mut env_map = std::collections::BTreeMap::<String, String>::new();
+
+    // 1. Managed envvars inherited from global
+    for m in managed_vars.iter().filter(|m| !m.from_game_override) {
+        env_map.insert(m.key.clone(), m.value.clone());
+    }
+
+    // 2. Custom envvars from global.env (can override global managed envvars)
+    if let Some(cfg) = &global_cfg {
+        for entry in &cfg.entries {
+            if !entry.enabled || !entry.is_custom_entry() {
+                continue;
+            }
+            let k = entry.key.trim();
+            if !k.is_empty() {
+                env_map.insert(k.to_string(), entry.value.clone());
             }
         }
-        FeatureState::Disabled => {
-            env_map.insert("MANGOHUD".to_string(), "0".to_string());
-        }
-        FeatureState::Inherit => {}
     }
 
-    // GameScope
-    let gamescope = game_mf
-        .as_ref()
-        .map(|g| &g.gamescope)
-        .filter(|m| !matches!(m, FeatureState::Inherit))
-        .unwrap_or(&global_mf.gamescope);
-    if gamescope.is_enabled() {
-        env_map.insert("ENABLE_GAMESCOPE_WSI".to_string(), "1".to_string());
+    // 3. Managed envvars overridden per-game
+    for m in managed_vars.iter().filter(|m| m.from_game_override) {
+        env_map.insert(m.key.clone(), m.value.clone());
     }
 
-    // Disable SMT
-    let disable_smt = game_mf
-        .as_ref()
-        .map(|g| &g.disable_smt)
-        .filter(|m| !matches!(m, FeatureState::Inherit))
-        .unwrap_or(&global_mf.disable_smt);
-    if disable_smt.is_enabled() {
-        let physical_cpus = get_physical_cpu_ids();
-        if !physical_cpus.is_empty() {
-            let count = physical_cpus.len();
-            let cpus_str = physical_cpus
-                .iter()
-                .map(|c| c.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            env_map.insert("WINE_CPU_TOPOLOGY".to_string(), format!("{}:{}", count, cpus_str));
-        }
-    }
-
-    // Reserve VRAM Headroom
-    let vram = game_mf
-        .as_ref()
-        .map(|g| &g.reserve_vram)
-        .filter(|m| !matches!(m, FeatureState::Inherit))
-        .unwrap_or(&global_mf.reserve_vram);
-    if let FeatureState::Enabled(mb_str) = vram {
-        let vendor = detect_gpu_vendor();
-        for (k, v) in compute_vram_envvars(mb_str, vendor) {
-            env_map.insert(k.to_string(), v);
-        }
-    }
-
-    // Shader Cache Size
-    let shader = game_mf
-        .as_ref()
-        .map(|g| &g.shader_cache_size)
-        .filter(|m| !matches!(m, FeatureState::Inherit))
-        .unwrap_or(&global_mf.shader_cache_size);
-    let vendor = detect_gpu_vendor();
-    match shader {
-        FeatureState::Enabled(mb_str) => {
-            for (k, v) in compute_shader_cache_envvars(mb_str, vendor) {
-                env_map.insert(k.to_string(), v);
+    // 4. Custom envvars from game config (override global & managed envvars)
+    if let Some(cfg) = &game_cfg {
+        for entry in &cfg.entries {
+            if !entry.enabled || !entry.is_custom_entry() {
+                continue;
             }
-        }
-        FeatureState::Disabled => {
-            for (k, v) in compute_shader_cache_envvars("0", vendor) {
-                env_map.insert(k.to_string(), v);
+            let k = entry.key.trim();
+            if !k.is_empty() {
+                env_map.insert(k.to_string(), entry.value.clone());
             }
-        }
-        FeatureState::Inherit => {}
-    }
-
-    // DLSS overrides
-    let dlss = game_mf
-        .as_ref()
-        .and_then(|g| g.dlss.as_ref())
-        .or(global_mf.dlss.as_ref());
-    if let Some(dlss) = dlss {
-        if dlss.upgrade {
-            env_map.insert("PROTON_DLSS_UPGRADE".to_string(), "1".to_string());
-        }
-        if dlss.indicator {
-            env_map.insert(
-                "DXVK_NVAPI_SET_NGX_DEBUG_OPTIONS".to_string(),
-                "DLSSIndicator=1024,DLSSGIndicator=2".to_string(),
-            );
-        }
-        if !dlss.super_resolution.is_empty() {
-            env_map.insert("DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE".to_string(), "on".to_string());
-            env_map.insert(
-                "DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION".to_string(),
-                dlss.super_resolution.clone(),
-            );
-        }
-        if !dlss.ray_reconstruction.is_empty() {
-            env_map.insert("DXVK_NVAPI_DRS_NGX_DLSS_RR_OVERRIDE".to_string(), "on".to_string());
-            env_map.insert(
-                "DXVK_NVAPI_DRS_NGX_DLSS_RR_OVERRIDE_RENDER_PRESET_SELECTION".to_string(),
-                dlss.ray_reconstruction.clone(),
-            );
-        }
-        if !dlss.frame_generation.is_empty() {
-            env_map.insert("DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE".to_string(), "on".to_string());
-            env_map.insert(
-                "DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION".to_string(),
-                dlss.frame_generation.clone(),
-            );
         }
     }
 
@@ -835,7 +985,7 @@ impl ManagedFeatures {
             entries
                 .iter()
                 .rev()
-                .find(|e| e.enabled && e.key == key)
+                .find(|e| !e.is_custom && e.enabled && e.key == key)
                 .map(|e| e.value.clone())
         };
 
@@ -972,7 +1122,8 @@ impl ManagedFeatures {
         };
 
         let has_any_dlss_key = entries.iter().any(|e| {
-            e.enabled
+            !e.is_custom
+                && e.enabled
                 && matches!(
                     e.key.as_str(),
                     "PROTON_DLSS_UPGRADE"
@@ -1058,9 +1209,10 @@ impl ManagedFeatures {
         ) || key.starts_with("NEUTRON_")
     }
 
+    #[cfg(test)]
     pub fn sync_from_entries(&mut self, entries: &[EnvEntry]) {
         for entry in entries {
-            if !entry.enabled {
+            if !entry.enabled || entry.is_custom {
                 continue;
             }
             let key = entry.key.trim();
@@ -1199,11 +1351,11 @@ impl ManagedFeatures {
 
     pub fn apply_to_entries(&self, entries: &mut Vec<EnvEntry>, is_global: bool) {
         let remove_keys = |entries: &mut Vec<EnvEntry>, keys: &[&str]| {
-            entries.retain(|e| !keys.contains(&e.key.as_str()));
+            entries.retain(|e| e.is_custom || !keys.contains(&e.key.as_str()));
         };
 
         let upsert = |entries: &mut Vec<EnvEntry>, key: &str, value: &str| {
-            if let Some(existing) = entries.iter_mut().find(|e| e.key == key) {
+            if let Some(existing) = entries.iter_mut().find(|e| !e.is_custom && e.key == key) {
                 existing.value = value.to_string();
                 existing.enabled = true;
             } else {
@@ -1211,6 +1363,7 @@ impl ManagedFeatures {
                     key: key.to_string(),
                     value: value.to_string(),
                     enabled: true,
+                    is_custom: false,
                     comment_above: None,
                 });
             }
@@ -1482,6 +1635,7 @@ impl GameConfig {
         };
 
         let mut entries = Vec::new();
+        let mut in_custom_section = false;
 
         for line in content.lines() {
             let trimmed = line.trim();
@@ -1490,6 +1644,18 @@ impl GameConfig {
             }
             if trimmed.starts_with('#') {
                 let comment_text = trimmed.trim_start_matches('#').trim();
+                if comment_text.starts_with("Custom envvars") {
+                    in_custom_section = true;
+                    continue;
+                }
+                if comment_text.starts_with("Neutron configs")
+                    || comment_text.starts_with("Reserve VRAM headroom")
+                    || comment_text.starts_with("Shader cache size")
+                    || comment_text.starts_with("DLSS overrides")
+                {
+                    in_custom_section = false;
+                    continue;
+                }
                 // 1. Standard format: "# <Game Title> overrides ======"
                 let clean = comment_text.trim_end_matches('=').trim();
                 if let Some(t) = clean.strip_suffix(" overrides") {
@@ -1511,7 +1677,7 @@ impl GameConfig {
                     continue;
                 }
                 // 3. Disabled custom envvar: "#<key>=<value>"
-                if let Some(disabled_entry) = parse_disabled_env_line(trimmed) {
+                if let Some(disabled_entry) = parse_disabled_env_line(trimmed, in_custom_section) {
                     entries.push(disabled_entry);
                 }
                 continue;
@@ -1524,11 +1690,19 @@ impl GameConfig {
                     continue;
                 }
                 let value = parse_env_value(val);
+                let is_custom = if key.starts_with("NEUTRON_") {
+                    false
+                } else if in_custom_section {
+                    true
+                } else {
+                    !ManagedFeatures::is_managed_key(&key)
+                };
 
                 entries.push(EnvEntry {
                     key,
                     value,
                     enabled: true,
+                    is_custom,
                     comment_above: None,
                 });
             }
@@ -1575,7 +1749,7 @@ impl GameConfig {
             self.entries
                 .iter()
                 .rev()
-                .find(|e| e.enabled && keys.contains(&e.key.as_str()))
+                .find(|e| !e.is_custom && e.enabled && keys.contains(&e.key.as_str()))
                 .map(|e| e.value.clone())
         };
 
@@ -1707,7 +1881,7 @@ impl GameConfig {
         let mut custom_lines = Vec::new();
         for entry in &self.entries {
             let key = entry.key.trim();
-            if key.is_empty() || ManagedFeatures::is_managed_key(key) {
+            if key.is_empty() || !entry.is_custom_entry() {
                 continue;
             }
             let line = format_env_line(key, &entry.value);
@@ -2137,45 +2311,25 @@ mod tests {
         assert_eq!(parse_vdf_key(vdf, "missing"), None);
     }
 
+    fn mk_entry(key: &str, value: &str, enabled: bool, is_custom: bool) -> EnvEntry {
+        EnvEntry {
+            key: key.to_string(),
+            value: value.to_string(),
+            enabled,
+            is_custom,
+            comment_above: None,
+        }
+    }
+
     #[test]
     fn test_managed_features_extract_and_apply() {
         let mut entries = vec![
-            EnvEntry {
-                key: "NEUTRON_USE_PROTON".into(),
-                value: "proton-cachyos-slr".into(),
-                enabled: true,
-                comment_above: None,
-            },
-            EnvEntry {
-                key: "MANGOHUD".into(),
-                value: "1".into(),
-                enabled: true,
-                comment_above: None,
-            },
-            EnvEntry {
-                key: "NEUTRON_RESERVE_VRAM".into(),
-                value: "512".into(),
-                enabled: true,
-                comment_above: None,
-            },
-            EnvEntry {
-                key: "NEUTRON_SHADER_CACHE_SIZE".into(),
-                value: "10240".into(),
-                enabled: true,
-                comment_above: None,
-            },
-            EnvEntry {
-                key: "NEUTRON_LAUNCHER_TIMEOUT".into(),
-                value: "3".into(),
-                enabled: true,
-                comment_above: None,
-            },
-            EnvEntry {
-                key: "DXVK_HDR".into(),
-                value: "1".into(),
-                enabled: true,
-                comment_above: None,
-            },
+            mk_entry("NEUTRON_USE_PROTON", "proton-cachyos-slr", true, false),
+            mk_entry("MANGOHUD", "1", true, false),
+            mk_entry("NEUTRON_RESERVE_VRAM", "512", true, false),
+            mk_entry("NEUTRON_SHADER_CACHE_SIZE", "10240", true, false),
+            mk_entry("NEUTRON_LAUNCHER_TIMEOUT", "3", true, false),
+            mk_entry("DXVK_HDR", "1", true, true),
         ];
 
         let mut mf = ManagedFeatures::extract(&entries, true);
@@ -2257,48 +2411,13 @@ mod tests {
             path: PathBuf::from("/dummy/global.env"),
             icon_path: None,
             entries: vec![
-                EnvEntry {
-                    key: "NEUTRON_LAUNCHER_TIMEOUT".into(),
-                    value: "2".into(),
-                    enabled: true,
-                    comment_above: None,
-                },
-                EnvEntry {
-                    key: "NEUTRON_USE_PROTON".into(),
-                    value: "proton-cachyos-slr".into(),
-                    enabled: true,
-                    comment_above: None,
-                },
-                EnvEntry {
-                    key: "NEUTRON_USE_GAMEMODE".into(),
-                    value: "1".into(),
-                    enabled: true,
-                    comment_above: None,
-                },
-                EnvEntry {
-                    key: "MANGOHUD".into(),
-                    value: "0".into(),
-                    enabled: true,
-                    comment_above: None,
-                },
-                EnvEntry {
-                    key: "NEUTRON_USE_GAMESCOPE".into(),
-                    value: "0".into(),
-                    enabled: true,
-                    comment_above: None,
-                },
-                EnvEntry {
-                    key: "NEUTRON_RESERVE_VRAM".into(),
-                    value: "256".into(),
-                    enabled: true,
-                    comment_above: None,
-                },
-                EnvEntry {
-                    key: "NEUTRON_SHADER_CACHE_SIZE".into(),
-                    value: "10240".into(),
-                    enabled: true,
-                    comment_above: None,
-                },
+                mk_entry("NEUTRON_LAUNCHER_TIMEOUT", "2", true, false),
+                mk_entry("NEUTRON_USE_PROTON", "proton-cachyos-slr", true, false),
+                mk_entry("NEUTRON_USE_GAMEMODE", "1", true, false),
+                mk_entry("MANGOHUD", "0", true, false),
+                mk_entry("NEUTRON_USE_GAMESCOPE", "0", true, false),
+                mk_entry("NEUTRON_RESERVE_VRAM", "256", true, false),
+                mk_entry("NEUTRON_SHADER_CACHE_SIZE", "10240", true, false),
             ],
         };
 
@@ -2346,30 +2465,10 @@ mod tests {
             path: PathBuf::from("/dummy/3669870.env"),
             icon_path: None,
             entries: vec![
-                EnvEntry {
-                    key: "MANGOHUD".into(),
-                    value: "1".into(),
-                    enabled: true,
-                    comment_above: None,
-                },
-                EnvEntry {
-                    key: "MANGOHUD_CONFIG".into(),
-                    value: "cpu_temp,gpu_temp".into(),
-                    enabled: true,
-                    comment_above: None,
-                },
-                EnvEntry {
-                    key: "DXVK_HDR".into(),
-                    value: "1".into(),
-                    enabled: true,
-                    comment_above: None,
-                },
-                EnvEntry {
-                    key: "VKD3D_CONFIG".into(),
-                    value: "descriptor_heap".into(),
-                    enabled: true,
-                    comment_above: None,
-                },
+                mk_entry("MANGOHUD", "1", true, false),
+                mk_entry("MANGOHUD_CONFIG", "cpu_temp,gpu_temp", true, false),
+                mk_entry("DXVK_HDR", "1", true, true),
+                mk_entry("VKD3D_CONFIG", "descriptor_heap", true, true),
             ],
         };
 
@@ -2444,30 +2543,25 @@ DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION=render_preset_k
     #[test]
     fn test_dlss_overrides_extract_and_format() {
         let entries = vec![
-            EnvEntry {
-                key: "PROTON_DLSS_UPGRADE".into(),
-                value: "1".into(),
-                enabled: true,
-                comment_above: None,
-            },
-            EnvEntry {
-                key: "DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION".into(),
-                value: "render_preset_k".into(),
-                enabled: true,
-                comment_above: None,
-            },
-            EnvEntry {
-                key: "DXVK_NVAPI_DRS_NGX_DLSS_RR_OVERRIDE_RENDER_PRESET_SELECTION".into(),
-                value: "render_preset_e".into(),
-                enabled: true,
-                comment_above: None,
-            },
-            EnvEntry {
-                key: "DXVK_NVAPI_SET_NGX_DEBUG_OPTIONS".into(),
-                value: "DLSSIndicator=1024,DLSSGIndicator=2".into(),
-                enabled: true,
-                comment_above: None,
-            },
+            mk_entry("PROTON_DLSS_UPGRADE", "1", true, false),
+            mk_entry(
+                "DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION",
+                "render_preset_k",
+                true,
+                false,
+            ),
+            mk_entry(
+                "DXVK_NVAPI_DRS_NGX_DLSS_RR_OVERRIDE_RENDER_PRESET_SELECTION",
+                "render_preset_e",
+                true,
+                false,
+            ),
+            mk_entry(
+                "DXVK_NVAPI_SET_NGX_DEBUG_OPTIONS",
+                "DLSSIndicator=1024,DLSSGIndicator=2",
+                true,
+                false,
+            ),
         ];
 
         let mf = ManagedFeatures::extract(&entries, false);
@@ -2521,24 +2615,14 @@ DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION=render_preset_k
     fn test_sync_from_custom_entries_and_reformat() {
         let mut mf = ManagedFeatures::extract(&[], false);
         let mut entries = vec![
-            EnvEntry {
-                key: "CUSTOM_VAR".into(),
-                value: "hello".into(),
-                enabled: true,
-                comment_above: None,
-            },
-            EnvEntry {
-                key: "MANGOHUD".into(),
-                value: "1".into(),
-                enabled: true,
-                comment_above: None,
-            },
-            EnvEntry {
-                key: "DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION".into(),
-                value: "render_preset_custom_99".into(),
-                enabled: true,
-                comment_above: None,
-            },
+            mk_entry("CUSTOM_VAR", "hello", true, true),
+            mk_entry("MANGOHUD", "1", true, false),
+            mk_entry(
+                "DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION",
+                "render_preset_custom_99",
+                true,
+                false,
+            ),
         ];
 
         mf.sync_from_entries(&entries);
@@ -2584,96 +2668,46 @@ DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION=render_preset_k
         assert_eq!(format_cpu_ranges(&[]), "");
 
         // SMT Feature extraction variations
-        let entries_enabled = vec![EnvEntry {
-            key: "NEUTRON_DISABLE_SMT".into(),
-            value: "1".into(),
-            enabled: true,
-            comment_above: None,
-        }];
+        let entries_enabled = vec![mk_entry("NEUTRON_DISABLE_SMT", "1", true, false)];
         let mf = ManagedFeatures::extract(&entries_enabled, false);
         assert_eq!(mf.disable_smt, FeatureState::Enabled("".into()));
 
-        let entries_custom = vec![EnvEntry {
-            key: "NEUTRON_DISABLE_SMT".into(),
-            value: "0-7".into(),
-            enabled: true,
-            comment_above: None,
-        }];
+        let entries_custom = vec![mk_entry("NEUTRON_DISABLE_SMT", "0-7", true, false)];
         let mf_custom = ManagedFeatures::extract(&entries_custom, false);
         assert_eq!(mf_custom.disable_smt, FeatureState::Enabled("".into()));
 
-        let entries_disabled = vec![EnvEntry {
-            key: "NEUTRON_DISABLE_SMT".into(),
-            value: "0".into(),
-            enabled: true,
-            comment_above: None,
-        }];
+        let entries_disabled = vec![mk_entry("NEUTRON_DISABLE_SMT", "0", true, false)];
         let mf_disabled = ManagedFeatures::extract(&entries_disabled, false);
         assert_eq!(mf_disabled.disable_smt, FeatureState::Disabled);
 
-        let entries_smt_zero = vec![EnvEntry {
-            key: "NEUTRON_SMT".into(),
-            value: "0".into(),
-            enabled: true,
-            comment_above: None,
-        }];
+        let entries_smt_zero = vec![mk_entry("NEUTRON_SMT", "0", true, false)];
         let mf_smt_zero = ManagedFeatures::extract(&entries_smt_zero, false);
         assert_eq!(mf_smt_zero.disable_smt, FeatureState::Enabled("".into()));
 
-        let entries_smt_one = vec![EnvEntry {
-            key: "NEUTRON_SMT".into(),
-            value: "1".into(),
-            enabled: true,
-            comment_above: None,
-        }];
+        let entries_smt_one = vec![mk_entry("NEUTRON_SMT", "1", true, false)];
         let mf_smt_one = ManagedFeatures::extract(&entries_smt_one, false);
         assert_eq!(mf_smt_one.disable_smt, FeatureState::Disabled);
 
-        let entries_topology = vec![EnvEntry {
-            key: "WINE_CPU_TOPOLOGY".into(),
-            value: "8:0,1,2,3,4,5,6,7".into(),
-            enabled: true,
-            comment_above: None,
-        }];
+        let entries_topology = vec![mk_entry("WINE_CPU_TOPOLOGY", "8:0,1,2,3,4,5,6,7", true, false)];
         let mf_topo = ManagedFeatures::extract(&entries_topology, false);
         assert_eq!(mf_topo.disable_smt, FeatureState::Enabled("".into()));
 
-        let entries_topology_zero = vec![EnvEntry {
-            key: "WINE_CPU_TOPOLOGY".into(),
-            value: "0".into(),
-            enabled: true,
-            comment_above: None,
-        }];
+        let entries_topology_zero = vec![mk_entry("WINE_CPU_TOPOLOGY", "0", true, false)];
         let mf_topo_zero = ManagedFeatures::extract(&entries_topology_zero, false);
         assert_eq!(mf_topo_zero.disable_smt, FeatureState::Disabled);
 
         // SMT sync from custom entries
         let mut mf_sync = ManagedFeatures::extract(&[], false);
-        let custom_entries = vec![EnvEntry {
-            key: "NEUTRON_DISABLE_SMT".into(),
-            value: "0-7".into(),
-            enabled: true,
-            comment_above: None,
-        }];
+        let custom_entries = vec![mk_entry("NEUTRON_DISABLE_SMT", "0-7", true, false)];
         mf_sync.sync_from_entries(&custom_entries);
         assert_eq!(mf_sync.disable_smt, FeatureState::Enabled("".into()));
 
-        let custom_topo_entries = vec![EnvEntry {
-            key: "WINE_CPU_TOPOLOGY".into(),
-            value: "8:0,1,2,3,4,5,6,7".into(),
-            enabled: true,
-            comment_above: None,
-        }];
+        let custom_topo_entries = vec![mk_entry("WINE_CPU_TOPOLOGY", "8:0,1,2,3,4,5,6,7", true, false)];
         let mut mf_sync_topo = ManagedFeatures::extract(&[], false);
         mf_sync_topo.sync_from_entries(&custom_topo_entries);
         assert_eq!(mf_sync_topo.disable_smt, FeatureState::Enabled("".into()));
 
-        let custom_topo_zero = vec![EnvEntry {
-            key: "WINE_CPU_TOPOLOGY".into(),
-            value: "0".into(),
-            enabled: true,
-            comment_above: None,
-        }];
+        let custom_topo_zero = vec![mk_entry("WINE_CPU_TOPOLOGY", "0", true, false)];
         mf_sync_topo.sync_from_entries(&custom_topo_zero);
         assert_eq!(mf_sync_topo.disable_smt, FeatureState::Disabled);
     }
@@ -2705,36 +2739,11 @@ ENABLED_VAR=1
         assert_eq!(
             cfg.entries,
             vec![
-                EnvEntry {
-                    key: "ENABLED_VAR".into(),
-                    value: "1".into(),
-                    enabled: true,
-                    comment_above: None,
-                },
-                EnvEntry {
-                    key: "FOO".into(),
-                    value: "bar".into(),
-                    enabled: false,
-                    comment_above: None,
-                },
-                EnvEntry {
-                    key: "QUOTED".into(),
-                    value: "hello world".into(),
-                    enabled: false,
-                    comment_above: None,
-                },
-                EnvEntry {
-                    key: "EMPTY".into(),
-                    value: "".into(),
-                    enabled: false,
-                    comment_above: None,
-                },
-                EnvEntry {
-                    key: "SPACED".into(),
-                    value: "42".into(),
-                    enabled: false,
-                    comment_above: None,
-                },
+                mk_entry("ENABLED_VAR", "1", true, true),
+                mk_entry("FOO", "bar", false, true),
+                mk_entry("QUOTED", "hello world", false, true),
+                mk_entry("EMPTY", "", false, true),
+                mk_entry("SPACED", "42", false, true),
             ]
         );
 
@@ -2784,35 +2793,15 @@ ENABLED_VAR=1
 
     #[test]
     fn test_is_key_overridden_in_entries() {
-        let disabled_only = vec![EnvEntry {
-            key: "DXVK_HDR".into(),
-            value: "1".into(),
-            enabled: false,
-            comment_above: None,
-        }];
+        let disabled_only = vec![mk_entry("DXVK_HDR", "1", false, true)];
         assert!(!is_key_overridden_in_entries(&disabled_only, "DXVK_HDR"));
 
-        let enabled_with_spaces = vec![EnvEntry {
-            key: " DXVK_HDR ".into(),
-            value: "0".into(),
-            enabled: true,
-            comment_above: None,
-        }];
+        let enabled_with_spaces = vec![mk_entry(" DXVK_HDR ", "0", true, true)];
         assert!(is_key_overridden_in_entries(&enabled_with_spaces, "DXVK_HDR"));
 
         let disabled_and_enabled = vec![
-            EnvEntry {
-                key: "DXVK_HDR".into(),
-                value: "0".into(),
-                enabled: false,
-                comment_above: None,
-            },
-            EnvEntry {
-                key: "DXVK_HDR".into(),
-                value: "1".into(),
-                enabled: true,
-                comment_above: None,
-            },
+            mk_entry("DXVK_HDR", "0", false, true),
+            mk_entry("DXVK_HDR", "1", true, true),
         ];
         assert!(is_key_overridden_in_entries(&disabled_and_enabled, "DXVK_HDR"));
         assert!(!is_key_overridden_in_entries(
@@ -2837,5 +2826,103 @@ ENABLED_VAR=1
         assert!(compute_vram_envvars_with("12000", Some(10240), Some("0x10de:0x2206")).is_empty());
         assert!(compute_vram_envvars_with("2048", None, Some("0x10de:0x2206")).is_empty());
         assert!(compute_vram_envvars_with("2048", Some(10240), None).is_empty());
+    }
+
+    #[test]
+    fn test_compute_managed_envvars_and_custom_override_roundtrip() {
+        let mut global_mf = ManagedFeatures::extract(&[], true);
+        global_mf.mangohud = FeatureState::Enabled("fps".into());
+        global_mf.gamescope = FeatureState::Enabled("".into());
+        global_mf.disable_smt = FeatureState::Enabled("".into());
+        global_mf.reserve_vram = FeatureState::Enabled("2048".into());
+        global_mf.shader_cache_size = FeatureState::Enabled("10240".into());
+        global_mf.dlss = Some(DlssSettings {
+            upgrade: true,
+            indicator: false,
+            super_resolution: "render_preset_k".into(),
+            ray_reconstruction: String::new(),
+            frame_generation: String::new(),
+        });
+
+        let mut game_mf = ManagedFeatures::extract(&[], false);
+        game_mf.shader_cache_size = FeatureState::Enabled("4096".into());
+
+        let managed_vars = compute_managed_envvars_with(
+            &global_mf,
+            Some(&game_mf),
+            GpuVendor::Amd,
+            |mb, _v| compute_vram_envvars_with(mb, Some(10240), Some("0x1002:0x744c")),
+            &[0, 1, 2, 3],
+        );
+
+        assert!(!managed_vars.iter().any(|m| m.key == "MANGOHUD"));
+        assert!(managed_vars.contains(&ManagedEnvVar {
+            key: "MANGOHUD_CONFIG".into(),
+            value: "fps".into(),
+            source: "MangoHud (Global)".into(),
+            category: ManagedCategory::Wrapper,
+            from_game_override: false,
+        }));
+        assert!(managed_vars.contains(&ManagedEnvVar {
+            key: "ENABLE_GAMESCOPE_WSI".into(),
+            value: "1".into(),
+            source: "GameScope (Global)".into(),
+            category: ManagedCategory::Wrapper,
+            from_game_override: false,
+        }));
+        assert!(managed_vars.contains(&ManagedEnvVar {
+            key: "WINE_CPU_TOPOLOGY".into(),
+            value: "4:0,1,2,3".into(),
+            source: "Disable SMT (Global)".into(),
+            category: ManagedCategory::Wrapper,
+            from_game_override: false,
+        }));
+        assert!(managed_vars.contains(&ManagedEnvVar {
+            key: "VK_VRAM_REPORT_LIMIT_HEAP_SIZE".into(),
+            value: "8192".into(),
+            source: "Reserve VRAM headroom (Global)".into(),
+            category: ManagedCategory::ManagedConfig,
+            from_game_override: false,
+        }));
+        assert!(managed_vars.contains(&ManagedEnvVar {
+            key: "MESA_SHADER_CACHE_MAX_SIZE".into(),
+            value: "4096M".into(),
+            source: "Shader cache size (Game override)".into(),
+            category: ManagedCategory::ManagedConfig,
+            from_game_override: true,
+        }));
+
+        // Custom override of managed envvar persists cleanly across save/load and wins in effective envvars.
+        let temp_dir = std::env::temp_dir().join(format!("neutron_managed_override_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let global_cfg = GameConfig {
+            id: "global".into(),
+            title: "Global".into(),
+            path: temp_dir.join("global.env"),
+            icon_path: None,
+            entries: vec![
+                mk_entry("MANGOHUD", "1", true, false),
+                mk_entry("MANGOHUD_CONFIG", "fps", true, false),
+                mk_entry("MANGOHUD_CONFIG", "cpu_temp", true, true),
+            ],
+        };
+        global_cfg.save().unwrap();
+        let reloaded = GameConfig::load_from_file(&global_cfg.path).unwrap();
+        let reloaded_mf = ManagedFeatures::extract(&reloaded.entries, true);
+        assert_eq!(reloaded_mf.mangohud, FeatureState::Enabled("fps".into()));
+        assert!(
+            reloaded
+                .entries
+                .iter()
+                .any(|e| e.is_custom && e.key == "MANGOHUD_CONFIG" && e.value == "cpu_temp")
+        );
+
+        let effective = compute_effective_envvars_from_dir(&temp_dir, "global");
+        assert!(!effective.iter().any(|(k, _)| k == "MANGOHUD"));
+        assert!(effective.contains(&("MANGOHUD_CONFIG".into(), "cpu_temp".into())));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

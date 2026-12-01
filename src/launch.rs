@@ -833,25 +833,90 @@ pub fn exec_compat_verb(verb: &str, args: &[String]) -> ! {
     std::process::exit(1);
 }
 
-/// Wraps `full_cmd` with `taskset -c <cores>` when Disable SMT is enabled.
-fn wrap_with_taskset(
+fn resolve_feature<'a, F>(
+    global_mf: Option<&'a ManagedFeatures>,
+    game_mf: Option<&'a ManagedFeatures>,
+    select: F,
+) -> Option<&'a FeatureState>
+where
+    F: Fn(&ManagedFeatures) -> &FeatureState,
+{
+    game_mf
+        .map(&select)
+        .filter(|m| !matches!(m, FeatureState::Inherit))
+        .or_else(|| global_mf.map(select))
+}
+
+fn apply_wrappers_with<C, T, G>(
     full_cmd: &mut Vec<String>,
     global_mf: Option<&ManagedFeatures>,
     game_mf: Option<&ManagedFeatures>,
-) {
-    let disable_smt = game_mf
-        .map(|g| &g.disable_smt)
-        .filter(|m| !matches!(m, FeatureState::Inherit))
-        .or_else(|| global_mf.map(|g| &g.disable_smt));
+    has_cmd: C,
+    physical_cores: T,
+    default_gamescope_args: G,
+) where
+    C: Fn(&str) -> bool,
+    T: Fn() -> String,
+    G: Fn() -> String,
+{
+    // Wrap with MangoHud if enabled (innermost, inside gamescope/gamemoderun)
+    if matches!(
+        resolve_feature(global_mf, game_mf, |m| &m.mangohud),
+        Some(FeatureState::Enabled(_))
+    ) && has_cmd("mangohud")
+    {
+        full_cmd.insert(0, "mangohud".to_string());
+    }
 
-    if matches!(disable_smt, Some(FeatureState::Enabled(_))) && is_command_available("taskset") {
-        let cores_to_use = crate::config::get_physical_cpu_cores_arg();
+    // Wrap with taskset -c <cores> when Disable SMT is enabled
+    if matches!(
+        resolve_feature(global_mf, game_mf, |m| &m.disable_smt),
+        Some(FeatureState::Enabled(_))
+    ) && has_cmd("taskset")
+    {
+        let cores_to_use = physical_cores();
         if !cores_to_use.is_empty() {
             full_cmd.insert(0, cores_to_use);
             full_cmd.insert(0, "-c".to_string());
             full_cmd.insert(0, "taskset".to_string());
         }
     }
+
+    // Wrap with GameScope if enabled
+    if let Some(FeatureState::Enabled(custom_args)) = resolve_feature(global_mf, game_mf, |m| &m.gamescope) {
+        if has_cmd("gamescope") {
+            let mut gs_cmd = vec!["gamescope".to_string()];
+            let args_to_use = if custom_args.trim().is_empty() {
+                default_gamescope_args()
+            } else {
+                custom_args.clone()
+            };
+            gs_cmd.extend(split_args(&args_to_use));
+            gs_cmd.push("--".to_string());
+            gs_cmd.append(full_cmd);
+            *full_cmd = gs_cmd;
+        }
+    }
+
+    // Wrap with GameMode if enabled
+    if matches!(
+        resolve_feature(global_mf, game_mf, |m| &m.gamemode),
+        Some(FeatureState::Enabled(_))
+    ) && has_cmd("gamemoderun")
+    {
+        full_cmd.insert(0, "gamemoderun".to_string());
+    }
+}
+
+fn apply_wrappers(full_cmd: &mut Vec<String>, global_mf: Option<&ManagedFeatures>, game_mf: Option<&ManagedFeatures>) {
+    apply_wrappers_with(
+        full_cmd,
+        global_mf,
+        game_mf,
+        is_command_available,
+        crate::config::get_physical_cpu_cores_arg,
+        crate::config::compute_default_gamescope_args,
+    );
 }
 
 pub fn exec_compat_game(verb: &str, app_id: &str, game_args: &[String]) -> ! {
@@ -876,43 +941,7 @@ pub fn exec_compat_game(verb: &str, app_id: &str, game_args: &[String]) -> ! {
     setup_tool_paths(&proton_dir, slr_dir.as_deref());
 
     let mut full_cmd = build_proton_command(&proton_dir, slr_dir.as_deref(), verb, game_args);
-
-    wrap_with_taskset(&mut full_cmd, global_mf.as_ref(), game_mf.as_ref());
-
-    // Wrap with GameScope if enabled
-    let gamescope = game_mf
-        .as_ref()
-        .map(|g| &g.gamescope)
-        .filter(|m| !matches!(m, FeatureState::Inherit))
-        .or_else(|| global_mf.as_ref().map(|g| &g.gamescope));
-
-    if let Some(FeatureState::Enabled(custom_args)) = gamescope {
-        if is_command_available("gamescope") {
-            let mut gs_cmd = vec!["gamescope".to_string()];
-            let args_to_use = if custom_args.trim().is_empty() {
-                crate::config::compute_default_gamescope_args()
-            } else {
-                custom_args.clone()
-            };
-            gs_cmd.extend(split_args(&args_to_use));
-            gs_cmd.push("--".to_string());
-            gs_cmd.extend(full_cmd);
-            full_cmd = gs_cmd;
-        }
-    }
-
-    // Wrap with GameMode if enabled
-    let gamemode = game_mf
-        .as_ref()
-        .map(|g| &g.gamemode)
-        .filter(|m| !matches!(m, FeatureState::Inherit))
-        .or_else(|| global_mf.as_ref().map(|g| &g.gamemode));
-
-    if let Some(FeatureState::Enabled(_)) = gamemode {
-        if is_command_available("gamemoderun") {
-            full_cmd.insert(0, "gamemoderun".to_string());
-        }
-    }
+    apply_wrappers(&mut full_cmd, global_mf.as_ref(), game_mf.as_ref());
 
     let mut cmd = Command::new(&full_cmd[0]);
     cmd.args(&full_cmd[1..]);
@@ -941,43 +970,7 @@ pub fn exec_command_wrap(app_id: &str, command: &[String]) -> ! {
     let (global_mf, game_mf) = load_managed_features(app_id);
 
     let mut full_cmd = command.to_vec();
-
-    wrap_with_taskset(&mut full_cmd, global_mf.as_ref(), game_mf.as_ref());
-
-    // Wrap with GameScope if enabled
-    let gamescope = game_mf
-        .as_ref()
-        .map(|g| &g.gamescope)
-        .filter(|m| !matches!(m, FeatureState::Inherit))
-        .or_else(|| global_mf.as_ref().map(|g| &g.gamescope));
-
-    if let Some(FeatureState::Enabled(custom_args)) = gamescope {
-        if is_command_available("gamescope") {
-            let mut gs_cmd = vec!["gamescope".to_string()];
-            let args_to_use = if custom_args.trim().is_empty() {
-                crate::config::compute_default_gamescope_args()
-            } else {
-                custom_args.clone()
-            };
-            gs_cmd.extend(split_args(&args_to_use));
-            gs_cmd.push("--".to_string());
-            gs_cmd.extend(full_cmd);
-            full_cmd = gs_cmd;
-        }
-    }
-
-    // Wrap with GameMode if enabled
-    let gamemode = game_mf
-        .as_ref()
-        .map(|g| &g.gamemode)
-        .filter(|m| !matches!(m, FeatureState::Inherit))
-        .or_else(|| global_mf.as_ref().map(|g| &g.gamemode));
-
-    if let Some(FeatureState::Enabled(_)) = gamemode {
-        if is_command_available("gamemoderun") {
-            full_cmd.insert(0, "gamemoderun".to_string());
-        }
-    }
+    apply_wrappers(&mut full_cmd, global_mf.as_ref(), game_mf.as_ref());
 
     let mut cmd = Command::new(&full_cmd[0]);
     cmd.args(&full_cmd[1..]);
@@ -1541,5 +1534,66 @@ mod tests {
             env::remove_var("NEUTRON_UNSET_GTK_PATH");
             env::remove_var("NEUTRON_ORIG_XDG_DATA_DIRS");
         }
+    }
+
+    #[test]
+    fn test_apply_wrappers_with_mangohud_order() {
+        let mut global_mf = ManagedFeatures::extract(&[], true);
+        global_mf.gamemode = FeatureState::Enabled(String::new());
+        global_mf.mangohud = FeatureState::Enabled("fps".into());
+        global_mf.gamescope = FeatureState::Enabled("-f".into());
+        global_mf.disable_smt = FeatureState::Enabled(String::new());
+
+        let mut cmd = vec!["proton".to_string(), "run".to_string(), "game.exe".to_string()];
+        apply_wrappers_with(
+            &mut cmd,
+            Some(&global_mf),
+            None,
+            |_| true,
+            || "0-3".to_string(),
+            || "-f".to_string(),
+        );
+        assert_eq!(
+            cmd,
+            vec![
+                "gamemoderun",
+                "gamescope",
+                "-f",
+                "--",
+                "taskset",
+                "-c",
+                "0-3",
+                "mangohud",
+                "proton",
+                "run",
+                "game.exe",
+            ]
+        );
+
+        // Game override disabling MangoHud omits mangohud wrapper.
+        let mut game_mf = ManagedFeatures::extract(&[], false);
+        game_mf.mangohud = FeatureState::Disabled;
+        let mut cmd2 = vec!["game.exe".to_string()];
+        apply_wrappers_with(
+            &mut cmd2,
+            Some(&global_mf),
+            Some(&game_mf),
+            |_| true,
+            || "0-3".to_string(),
+            || "-f".to_string(),
+        );
+        assert_eq!(
+            cmd2,
+            vec![
+                "gamemoderun",
+                "gamescope",
+                "-f",
+                "--",
+                "taskset",
+                "-c",
+                "0-3",
+                "game.exe"
+            ]
+        );
     }
 }

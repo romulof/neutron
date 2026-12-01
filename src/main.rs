@@ -23,36 +23,6 @@ fn setup_css() {
         entry.timeout-entry text {
             padding-right: 24px;
         }
-        entry.env-key-entry text {
-            padding-right: 0;
-            transition: padding-right 150ms ease-in-out;
-        }
-        entry.env-key-entry.show-check text {
-            padding-right: 28px;
-        }
-        entry.env-key-entry.warning image {
-            margin-right: 0;
-            transition: margin-right 150ms ease-in-out;
-        }
-        entry.env-key-entry.warning.show-check image {
-            margin-right: 28px;
-        }
-        entry.env-key-entry.warning.show-check text {
-            padding-right: 0;
-        }
-        checkbutton.env-key-check {
-            padding: 0;
-            min-width: 0;
-            min-height: 0;
-            opacity: 0;
-            transition: opacity 150ms ease-in-out;
-        }
-        checkbutton.env-key-check.show-check {
-            opacity: 1;
-        }
-        checkbutton.env-key-check > check {
-            margin: 0;
-        }
         .game-header-banner {
             border-radius: 8px;
         }
@@ -108,14 +78,21 @@ fn setup_css() {
         button.env-val-delete.show-trash {
             opacity: 1;
         }
+        image.managed-info-icon {
+            opacity: 0;
+            transition: opacity 150ms ease-in-out;
+        }
+        image.managed-info-icon.show-info {
+            opacity: 0.7;
+        }
+        image.managed-info-icon.show-info:hover {
+            opacity: 1;
+        }
         .dlss-note {
             font-size: 11px;
             opacity: 0.7;
         }
-        entry.warning {
-            border-color: @warning_color;
-        }
-        entry.warning image {
+        entry.env-override-warning image {
             color: @warning_color;
         }
         popover.warning-popover {

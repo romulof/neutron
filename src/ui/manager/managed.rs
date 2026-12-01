@@ -1,5 +1,5 @@
 use super::ManagerWindow;
-use crate::config::{FeatureState, ManagedFeatures, compute_shader_cache_envvars, compute_vram_envvars};
+use crate::config::{FeatureState, ManagedFeatures};
 use adw::prelude::*;
 use gtk4::glib;
 use libadwaita as adw;
@@ -184,6 +184,25 @@ pub fn build_managed_groups(mgr: &ManagerWindow, idx: usize) -> Vec<adw::Prefere
     groups
 }
 
+fn resolve_displayed_proton_version<'a>(
+    managed: &'a ManagedFeatures,
+    global_managed: Option<&'a ManagedFeatures>,
+    is_global: bool,
+) -> &'a str {
+    let is_overridden = !is_global && managed.proton_version.is_some();
+    if is_global || is_overridden {
+        managed
+            .proton_version
+            .as_deref()
+            .or_else(|| global_managed.and_then(|gm| gm.proton_version.as_deref()))
+            .unwrap_or("proton-cachyos-slr")
+    } else {
+        global_managed
+            .and_then(|gm| gm.proton_version.as_deref())
+            .unwrap_or("proton-cachyos-slr")
+    }
+}
+
 fn build_proton_row(
     mgr: &ManagerWindow,
     managed: &ManagedFeatures,
@@ -206,18 +225,7 @@ fn build_proton_row(
     }
 
     let is_overridden = !is_global && managed.proton_version.is_some();
-    let current_ver = if is_overridden {
-        managed
-            .proton_version
-            .as_deref()
-            .or_else(|| global_managed.as_ref().and_then(|gm| gm.proton_version.as_deref()))
-            .unwrap_or("proton-cachyos-slr")
-    } else {
-        global_managed
-            .as_ref()
-            .and_then(|gm| gm.proton_version.as_deref())
-            .unwrap_or("proton-cachyos-slr")
-    };
+    let current_ver = resolve_displayed_proton_version(managed, global_managed, is_global);
 
     let selected_ver_idx = available_versions.iter().position(|v| v == current_ver).unwrap_or(0);
     let string_list = gtk4::StringList::new(&available_versions.iter().map(|s| s.as_str()).collect::<Vec<_>>());
@@ -715,77 +723,13 @@ fn build_toggle_feature_row(
     row
 }
 
-fn build_env_table(entries: &[(&str, String)]) -> gtk4::Widget {
-    if entries.is_empty() {
-        return gtk4::Label::builder()
-            .label("No environment variables set")
-            .halign(gtk4::Align::Start)
-            .css_classes(["dim-label"])
-            .margin_top(4)
-            .margin_bottom(4)
-            .build()
-            .upcast();
-    }
-
-    let grid = gtk4::Grid::builder()
-        .column_homogeneous(true)
-        .column_spacing(12)
-        .row_spacing(8)
-        .margin_top(4)
-        .margin_bottom(4)
-        .build();
-
-    let key_hdr = gtk4::Label::builder()
-        .label("VARIABLE")
-        .halign(gtk4::Align::Start)
-        .hexpand(true)
-        .css_classes(["heading", "dim-label", "table-header"])
-        .build();
-    let val_hdr = gtk4::Label::builder()
-        .label("VALUE")
-        .halign(gtk4::Align::Start)
-        .hexpand(true)
-        .css_classes(["heading", "dim-label", "table-header"])
-        .build();
-
-    grid.attach(&key_hdr, 0, 0, 1, 1);
-    grid.attach(&val_hdr, 1, 0, 1, 1);
-
-    let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
-    grid.attach(&sep, 0, 1, 2, 1);
-
-    for (row, (k, v)) in entries.iter().enumerate() {
-        let key_label = gtk4::Label::builder()
-            .label(*k)
-            .halign(gtk4::Align::Start)
-            .valign(gtk4::Align::Center)
-            .hexpand(true)
-            .selectable(true)
-            .css_classes(["monospace"])
-            .build();
-        let val_label = gtk4::Label::builder()
-            .label(v)
-            .halign(gtk4::Align::Start)
-            .valign(gtk4::Align::Center)
-            .hexpand(true)
-            .selectable(true)
-            .css_classes(["monospace"])
-            .build();
-
-        grid.attach(&key_label, 0, (row + 2) as i32, 1, 1);
-        grid.attach(&val_label, 1, (row + 2) as i32, 1, 1);
-    }
-
-    grid.upcast()
-}
-
 fn build_vram_row(
     mgr: &ManagerWindow,
     managed: &ManagedFeatures,
     disk_managed: &ManagedFeatures,
     global_managed: Option<&ManagedFeatures>,
     is_global: bool,
-) -> adw::ExpanderRow {
+) -> adw::ActionRow {
     let is_overridden = is_global || !matches!(managed.reserve_vram, FeatureState::Inherit);
     let disk_vram = disk_managed.reserve_vram.clone();
 
@@ -810,12 +754,10 @@ fn build_vram_row(
         global_mb.clone()
     };
 
-    let vendor = crate::config::detect_gpu_vendor();
-
-    let expander = adw::ExpanderRow::builder().title("Reserve VRAM headroom").build();
+    let row = adw::ActionRow::builder().title("Reserve VRAM headroom").build();
 
     if managed.reserve_vram != disk_managed.reserve_vram {
-        expander.add_css_class("modified-row");
+        row.add_css_class("modified-row");
     }
 
     let is_vram_editable = is_global || is_overridden;
@@ -854,37 +796,6 @@ fn build_vram_row(
     overlay.set_child(Some(&vram_entry));
     overlay.add_overlay(&unit_label);
 
-    // Expanded section
-    let pref_row = non_activatable_row();
-    let vbox = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Vertical)
-        .spacing(6)
-        .margin_top(8)
-        .margin_bottom(10)
-        .margin_start(12)
-        .margin_end(12)
-        .build();
-
-    let table_box = gtk4::Box::builder().orientation(gtk4::Orientation::Vertical).build();
-
-    let update_table = {
-        let table_box = table_box.clone();
-        move |mb_str: &str| {
-            while let Some(child) = table_box.first_child() {
-                table_box.remove(&child);
-            }
-            let envs = compute_vram_envvars(mb_str, vendor);
-            let widget = build_env_table(&envs);
-            table_box.append(&widget);
-        }
-    };
-
-    update_table(&initial_mb);
-
-    vbox.append(&table_box);
-    pref_row.set_child(Some(&vbox));
-    expander.add_row(&pref_row);
-
     if !is_global {
         let override_check = gtk4::CheckButton::builder()
             .active(is_overridden)
@@ -892,10 +803,9 @@ fn build_vram_row(
             .tooltip_text("Override global configuration")
             .build();
 
-        let expander_clone = expander.clone();
+        let row_clone = row.clone();
         let vram_entry_clone = vram_entry.clone();
         let unit_label_clone = unit_label.clone();
-        let update_table_clone = update_table.clone();
         let mgr_check = mgr.clone();
         let g_mb = global_mb;
         let disk_vram_clone = disk_vram.clone();
@@ -911,15 +821,13 @@ fn build_vram_row(
                 let state = if digits.is_empty() || digits == "0" {
                     FeatureState::Disabled
                 } else {
-                    FeatureState::Enabled(digits.clone())
+                    FeatureState::Enabled(digits)
                 };
-                update_table_clone(&digits);
                 if let Some(mf) = mgr_check.current_managed.borrow_mut().as_mut() {
                     mf.reserve_vram = state;
                 }
             } else {
                 vram_entry_clone.set_text(&g_mb);
-                update_table_clone(&g_mb);
                 if let Some(mf) = mgr_check.current_managed.borrow_mut().as_mut() {
                     mf.reserve_vram = FeatureState::Inherit;
                 }
@@ -932,20 +840,20 @@ fn build_vram_row(
                 .map(|mf| mf.reserve_vram.clone())
                 .unwrap_or(FeatureState::Inherit);
             if cur_state != disk_vram_clone {
-                expander_clone.add_css_class("modified-row");
+                row_clone.add_css_class("modified-row");
             } else {
-                expander_clone.remove_css_class("modified-row");
+                row_clone.remove_css_class("modified-row");
             }
             mgr_check.update_dirty_state();
         });
 
-        expander.add_prefix(&override_check);
+        row.add_prefix(&override_check);
     }
 
-    expander.add_suffix(&overlay);
+    row.add_suffix(&overlay);
 
     {
-        let expander_clone = expander.clone();
+        let row_clone = row.clone();
         let mgr_entry = mgr.clone();
         let disk_vram_clone = disk_vram;
         vram_entry.connect_changed(move |e| {
@@ -958,7 +866,6 @@ fn build_vram_row(
                 e.set_text(&digits);
                 return;
             }
-            update_table(&digits);
             let state = if digits.is_empty() || digits == "0" {
                 FeatureState::Disabled
             } else {
@@ -968,15 +875,15 @@ fn build_vram_row(
                 mf.reserve_vram = state.clone();
             }
             if state != disk_vram_clone {
-                expander_clone.add_css_class("modified-row");
+                row_clone.add_css_class("modified-row");
             } else {
-                expander_clone.remove_css_class("modified-row");
+                row_clone.remove_css_class("modified-row");
             }
             mgr_entry.update_dirty_state();
         });
     }
 
-    expander
+    row
 }
 
 fn build_shader_cache_row(
@@ -985,7 +892,7 @@ fn build_shader_cache_row(
     disk_managed: &ManagedFeatures,
     global_managed: Option<&ManagedFeatures>,
     is_global: bool,
-) -> adw::ExpanderRow {
+) -> adw::ActionRow {
     let is_overridden = is_global || !matches!(managed.shader_cache_size, FeatureState::Inherit);
     let disk_shader = disk_managed.shader_cache_size.clone();
 
@@ -1011,11 +918,18 @@ fn build_shader_cache_row(
     };
 
     let vendor = crate::config::detect_gpu_vendor();
+    let vendor_text = match vendor {
+        crate::config::GpuVendor::Unknown => "Generic GPU detected".to_string(),
+        v => format!("{} detected", v.name()),
+    };
 
-    let expander = adw::ExpanderRow::builder().title("Shader cache size").build();
+    let row = adw::ActionRow::builder()
+        .title("Shader cache size")
+        .subtitle(&vendor_text)
+        .build();
 
     if managed.shader_cache_size != disk_managed.shader_cache_size {
-        expander.add_css_class("modified-row");
+        row.add_css_class("modified-row");
     }
 
     let is_editable = is_global || is_overridden;
@@ -1054,48 +968,6 @@ fn build_shader_cache_row(
     overlay.set_child(Some(&entry));
     overlay.add_overlay(&unit_label);
 
-    // Expanded section
-    let pref_row = non_activatable_row();
-    let vbox = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Vertical)
-        .spacing(6)
-        .margin_top(8)
-        .margin_bottom(10)
-        .margin_start(12)
-        .margin_end(12)
-        .build();
-
-    let vendor_text = match vendor {
-        crate::config::GpuVendor::Unknown => "Generic GPU detected".to_string(),
-        v => format!("{} detected", v.name()),
-    };
-    let vendor_label = gtk4::Label::builder()
-        .label(&vendor_text)
-        .halign(gtk4::Align::Start)
-        .css_classes(["dim-label"])
-        .build();
-
-    let table_box = gtk4::Box::builder().orientation(gtk4::Orientation::Vertical).build();
-
-    let update_table = {
-        let table_box = table_box.clone();
-        move |mb_str: &str| {
-            while let Some(child) = table_box.first_child() {
-                table_box.remove(&child);
-            }
-            let envs = compute_shader_cache_envvars(mb_str, vendor);
-            let widget = build_env_table(&envs);
-            table_box.append(&widget);
-        }
-    };
-
-    update_table(&initial_mb);
-
-    vbox.append(&vendor_label);
-    vbox.append(&table_box);
-    pref_row.set_child(Some(&vbox));
-    expander.add_row(&pref_row);
-
     if !is_global {
         let override_check = gtk4::CheckButton::builder()
             .active(is_overridden)
@@ -1103,10 +975,9 @@ fn build_shader_cache_row(
             .tooltip_text("Override global configuration")
             .build();
 
-        let expander_clone = expander.clone();
+        let row_clone = row.clone();
         let entry_clone = entry.clone();
         let unit_label_clone = unit_label.clone();
-        let update_table_clone = update_table.clone();
         let mgr_check = mgr.clone();
         let g_mb = global_mb;
         let disk_shader_clone = disk_shader.clone();
@@ -1122,15 +993,13 @@ fn build_shader_cache_row(
                 let state = if digits.is_empty() || digits == "0" {
                     FeatureState::Disabled
                 } else {
-                    FeatureState::Enabled(digits.clone())
+                    FeatureState::Enabled(digits)
                 };
-                update_table_clone(&digits);
                 if let Some(mf) = mgr_check.current_managed.borrow_mut().as_mut() {
                     mf.shader_cache_size = state;
                 }
             } else {
                 entry_clone.set_text(&g_mb);
-                update_table_clone(&g_mb);
                 if let Some(mf) = mgr_check.current_managed.borrow_mut().as_mut() {
                     mf.shader_cache_size = FeatureState::Inherit;
                 }
@@ -1143,20 +1012,20 @@ fn build_shader_cache_row(
                 .map(|mf| mf.shader_cache_size.clone())
                 .unwrap_or(FeatureState::Inherit);
             if cur_state != disk_shader_clone {
-                expander_clone.add_css_class("modified-row");
+                row_clone.add_css_class("modified-row");
             } else {
-                expander_clone.remove_css_class("modified-row");
+                row_clone.remove_css_class("modified-row");
             }
             mgr_check.update_dirty_state();
         });
 
-        expander.add_prefix(&override_check);
+        row.add_prefix(&override_check);
     }
 
-    expander.add_suffix(&overlay);
+    row.add_suffix(&overlay);
 
     {
-        let expander_clone = expander.clone();
+        let row_clone = row.clone();
         let mgr_entry = mgr.clone();
         let disk_shader_clone = disk_shader;
         entry.connect_changed(move |e| {
@@ -1169,7 +1038,6 @@ fn build_shader_cache_row(
                 e.set_text(&digits);
                 return;
             }
-            update_table(&digits);
             let state = if digits.is_empty() || digits == "0" {
                 FeatureState::Disabled
             } else {
@@ -1179,15 +1047,15 @@ fn build_shader_cache_row(
                 mf.shader_cache_size = state.clone();
             }
             if state != disk_shader_clone {
-                expander_clone.add_css_class("modified-row");
+                row_clone.add_css_class("modified-row");
             } else {
-                expander_clone.remove_css_class("modified-row");
+                row_clone.remove_css_class("modified-row");
             }
             mgr_entry.update_dirty_state();
         });
     }
 
-    expander
+    row
 }
 
 fn build_timeout_row(mgr: &ManagerWindow, managed: &ManagedFeatures, disk_managed: &ManagedFeatures) -> adw::ActionRow {
@@ -1390,17 +1258,6 @@ fn build_dlss_row(
     }
 
     let is_editable = is_global || is_overridden;
-
-    // Expand if overridden with active settings
-    if is_overridden
-        && (effective_dlss.upgrade
-            || effective_dlss.indicator
-            || !effective_dlss.super_resolution.is_empty()
-            || !effective_dlss.ray_reconstruction.is_empty()
-            || !effective_dlss.frame_generation.is_empty())
-    {
-        expander.set_expanded(true);
-    }
 
     // 1. DLSS Upgrade
     let upgrade_row = adw::ActionRow::builder().title("DLSS upgrade").build();
@@ -1645,4 +1502,36 @@ fn build_dlss_row(
     }
 
     expander
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_displayed_proton_version() {
+        let mut global_mf = ManagedFeatures::extract(&[], true);
+        global_mf.proton_version = Some("GE-Proton9-20".to_string());
+
+        // Global screen displays the saved global proton version instead of the default fallback.
+        assert_eq!(
+            resolve_displayed_proton_version(&global_mf, None, true),
+            "GE-Proton9-20"
+        );
+
+        // Game inheriting from global displays global proton version.
+        let game_inherit = ManagedFeatures::extract(&[], false);
+        assert_eq!(
+            resolve_displayed_proton_version(&game_inherit, Some(&global_mf), false),
+            "GE-Proton9-20"
+        );
+
+        // Game overriding proton displays its own override.
+        let mut game_override = ManagedFeatures::extract(&[], false);
+        game_override.proton_version = Some("Proton - Experimental".to_string());
+        assert_eq!(
+            resolve_displayed_proton_version(&game_override, Some(&global_mf), false),
+            "Proton - Experimental"
+        );
+    }
 }

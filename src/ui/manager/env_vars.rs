@@ -1,25 +1,167 @@
 use super::ManagerWindow;
-use crate::config::{EnvEntry, GameConfig, ManagedFeatures, is_key_overridden_in_entries};
+use crate::config::{
+    EnvEntry, GameConfig, ManagedCategory, ManagedEnvVar, ManagedFeatures, compute_managed_envvars,
+    is_key_overridden_in_entries,
+};
 use adw::prelude::*;
 use libadwaita as adw;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-struct InheritedRowWidgets {
-    key: String,
-    value: String,
-    key_label: gtk4::Label,
-    val_label: gtk4::Label,
+type WarningUpdaterList = Rc<RefCell<Vec<Rc<dyn Fn()>>>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadonlyEnvKind {
+    Managed { from_game_override: bool },
+    GlobalCustom,
 }
 
-fn wrap_key_entry_with_check(key_entry: &gtk4::Entry, check_btn: &gtk4::CheckButton) -> gtk4::Overlay {
-    let overlay = gtk4::Overlay::builder()
-        .hexpand(true)
-        .valign(gtk4::Align::Center)
-        .build();
-    overlay.set_child(Some(key_entry));
-    overlay.add_overlay(check_btn);
-    overlay
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReadonlyEnvRow {
+    key: String,
+    value: String,
+    source: String,
+    kind: ReadonlyEnvKind,
+}
+
+struct ReadonlyRowWidgets {
+    row: ReadonlyEnvRow,
+    key_box: gtk4::Box,
+    key_label: gtk4::Label,
+    val_box: gtk4::Box,
+    val_label: gtk4::Label,
+    popover_label: gtk4::Label,
+}
+
+fn parse_key_entry_text(raw: &str) -> (String, bool) {
+    let trimmed_start = raw.trim_start();
+    if let Some(rest) = trimmed_start.strip_prefix('#') {
+        (rest.trim_start_matches('#').trim_start().to_string(), false)
+    } else {
+        (raw.to_string(), true)
+    }
+}
+
+fn format_key_for_entry(key: &str, enabled: bool) -> String {
+    if enabled {
+        key.to_string()
+    } else {
+        let clean = key.trim_start().trim_start_matches('#').trim_start();
+        format!("#{}", clean)
+    }
+}
+
+fn build_ordered_readonly_rows(
+    is_global: bool,
+    managed_vars: &[ManagedEnvVar],
+    global_custom_entries: &[EnvEntry],
+) -> Vec<ReadonlyEnvRow> {
+    let mut rows = Vec::new();
+
+    let push_managed = |rows: &mut Vec<ReadonlyEnvRow>, from_game: bool, category: ManagedCategory| {
+        for m in managed_vars
+            .iter()
+            .filter(|m| m.from_game_override == from_game && m.category == category)
+        {
+            rows.push(ReadonlyEnvRow {
+                key: m.key.clone(),
+                value: m.value.clone(),
+                source: m.source.clone(),
+                kind: ReadonlyEnvKind::Managed {
+                    from_game_override: m.from_game_override,
+                },
+            });
+        }
+    };
+
+    // 1. Global: wrappers -> managed configs -> global envvar table (when viewing a game)
+    push_managed(&mut rows, false, ManagedCategory::Wrapper);
+    push_managed(&mut rows, false, ManagedCategory::ManagedConfig);
+
+    if !is_global {
+        for entry in global_custom_entries
+            .iter()
+            .filter(|e| e.enabled && !e.key.trim().is_empty() && e.is_custom_entry())
+        {
+            rows.push(ReadonlyEnvRow {
+                key: entry.key.trim().to_string(),
+                value: entry.value.clone(),
+                source: "Global environment variables".to_string(),
+                kind: ReadonlyEnvKind::GlobalCustom,
+            });
+        }
+
+        // 2. Game override: wrappers -> managed configs (followed by game's editable table)
+        push_managed(&mut rows, true, ManagedCategory::Wrapper);
+        push_managed(&mut rows, true, ManagedCategory::ManagedConfig);
+    }
+
+    rows
+}
+
+fn is_readonly_row_overridden(
+    row: &ReadonlyEnvRow,
+    current_custom_entries: &[EnvEntry],
+    global_custom_entries: &[EnvEntry],
+    managed_vars: &[ManagedEnvVar],
+) -> bool {
+    match row.kind {
+        ReadonlyEnvKind::Managed { from_game_override } => {
+            if is_key_overridden_in_entries(current_custom_entries, &row.key) {
+                return true;
+            }
+            !from_game_override && is_key_overridden_in_entries(global_custom_entries, &row.key)
+        }
+        ReadonlyEnvKind::GlobalCustom => {
+            is_key_overridden_in_entries(current_custom_entries, &row.key)
+                || managed_vars
+                    .iter()
+                    .any(|m| m.from_game_override && m.key.trim() == row.key.trim())
+        }
+    }
+}
+
+fn readonly_row_for_custom_key<'a>(
+    clean_key: &str,
+    enabled: bool,
+    readonly_rows: &'a [ReadonlyEnvRow],
+) -> Option<&'a ReadonlyEnvRow> {
+    if !enabled || clean_key.is_empty() {
+        return None;
+    }
+    readonly_rows.iter().rfind(|r| r.key == clean_key)
+}
+
+fn compute_current_env_context(mgr: &ManagerWindow, idx: usize) -> (Vec<ManagedEnvVar>, Vec<EnvEntry>) {
+    let (is_global, current_entries, global_entries) = {
+        let configs = mgr.configs.borrow();
+        let is_global = configs.get(idx).is_some_and(|c| c.id == "global");
+        let cur = configs.get(idx).map(|c| c.entries.clone()).unwrap_or_default();
+        let glob = if !is_global {
+            configs
+                .iter()
+                .find(|c| c.id == "global")
+                .map(|c| c.entries.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        (is_global, cur, glob)
+    };
+
+    let active_mf = mgr
+        .current_managed
+        .borrow()
+        .clone()
+        .unwrap_or_else(|| ManagedFeatures::extract(&current_entries, is_global));
+
+    if is_global {
+        (compute_managed_envvars(&active_mf, None), Vec::new())
+    } else {
+        let global_mf = ManagedFeatures::extract(&global_entries, true);
+        let global_custom: Vec<EnvEntry> = global_entries.into_iter().filter(|e| e.is_custom_entry()).collect();
+        (compute_managed_envvars(&global_mf, Some(&active_mf)), global_custom)
+    }
 }
 
 fn wrap_val_entry_with_delete(val_entry: &gtk4::Entry, delete_btn: &gtk4::Button) -> gtk4::Overlay {
@@ -30,18 +172,6 @@ fn wrap_val_entry_with_delete(val_entry: &gtk4::Entry, delete_btn: &gtk4::Button
     overlay.set_child(Some(val_entry));
     overlay.add_overlay(delete_btn);
     overlay
-}
-
-fn build_check_button(active: bool) -> gtk4::CheckButton {
-    gtk4::CheckButton::builder()
-        .active(active)
-        .can_target(false)
-        .focusable(false)
-        .halign(gtk4::Align::End)
-        .valign(gtk4::Align::Center)
-        .margin_end(7)
-        .css_classes(["env-key-check"])
-        .build()
 }
 
 fn build_delete_button() -> gtk4::Button {
@@ -57,22 +187,15 @@ fn build_delete_button() -> gtk4::Button {
         .build()
 }
 
-fn apply_disabled_style(
-    key_entry: &gtk4::Entry,
-    val_entry: &gtk4::Entry,
-    check_btn: &gtk4::CheckButton,
-    enabled: bool,
-) {
+fn apply_disabled_style(key_entry: &gtk4::Entry, val_entry: &gtk4::Entry, enabled: bool) {
     let attrs = gtk4::pango::AttrList::new();
     if enabled {
         key_entry.remove_css_class("disabled-entry");
         val_entry.remove_css_class("disabled-entry");
-        check_btn.set_tooltip_text(Some("Disable variable"));
     } else {
         attrs.insert(gtk4::pango::AttrInt::new_strikethrough(true));
         key_entry.add_css_class("disabled-entry");
         val_entry.add_css_class("disabled-entry");
-        check_btn.set_tooltip_text(Some("Enable variable"));
     }
     key_entry.set_attributes(&attrs);
     val_entry.set_attributes(&attrs);
@@ -81,23 +204,18 @@ fn apply_disabled_style(
 fn update_row_modified_style(
     key_entry: &gtk4::Entry,
     val_entry: &gtk4::Entry,
-    check_btn: &gtk4::CheckButton,
     disk_configs: &Rc<RefCell<Vec<GameConfig>>>,
     config_idx: usize,
 ) {
-    let cur_k = key_entry.text().to_string();
+    let (cur_k, cur_enabled) = parse_key_entry_text(&key_entry.text());
     let cur_v = val_entry.text().to_string();
-    let cur_enabled = check_btn.is_active();
     let in_disk = disk_configs
         .borrow()
         .get(config_idx)
         .map(|d| {
-            d.entries.iter().any(|e| {
-                !ManagedFeatures::is_managed_key(e.key.trim())
-                    && e.key == cur_k
-                    && e.value == cur_v
-                    && e.enabled == cur_enabled
-            })
+            d.entries
+                .iter()
+                .any(|e| e.is_custom_entry() && e.key == cur_k && e.value == cur_v && e.enabled == cur_enabled)
         })
         .unwrap_or(false);
     if in_disk {
@@ -109,7 +227,7 @@ fn update_row_modified_style(
     }
 }
 
-fn wire_key_warning(entry: &gtk4::Entry) -> Rc<dyn Fn()> {
+fn wire_key_warning(entry: &gtk4::Entry, readonly_data_state: Rc<RefCell<Vec<ReadonlyEnvRow>>>) -> Rc<dyn Fn()> {
     let popover = gtk4::Popover::builder()
         .autohide(false)
         .can_target(false)
@@ -120,7 +238,7 @@ fn wire_key_warning(entry: &gtk4::Entry) -> Rc<dyn Fn()> {
     popover.set_parent(entry);
 
     let label = gtk4::Label::builder()
-        .label("This configuration is managed by one of the options above.")
+        .label("")
         .css_classes(["warning-popover-label"])
         .build();
     popover.set_child(Some(&label));
@@ -128,26 +246,39 @@ fn wire_key_warning(entry: &gtk4::Entry) -> Rc<dyn Fn()> {
     let update_warning: Rc<dyn Fn()> = {
         let entry = entry.clone();
         let popover = popover.clone();
+        let label = label.clone();
+        let readonly_data_state = readonly_data_state.clone();
         Rc::new(move || {
             let raw = entry.text().to_string();
-            let clean = raw.trim();
-            let is_managed = !clean.is_empty()
-                && (ManagedFeatures::is_managed_key(clean)
-                    || clean.starts_with("NEUTRON_")
-                    || clean == "PROTON_DLSS_INDICATOR");
-            if is_managed {
+            let (parsed_key, enabled) = parse_key_entry_text(&raw);
+            let clean = parsed_key.trim();
+
+            let warning_msg =
+                if let Some(row) = readonly_row_for_custom_key(clean, enabled, &readonly_data_state.borrow()) {
+                    match row.kind {
+                        ReadonlyEnvKind::Managed { .. } => Some(format!("Overrides managed config: {}", row.source)),
+                        ReadonlyEnvKind::GlobalCustom => Some(format!("Overrides {}", row.source)),
+                    }
+                } else if !clean.is_empty() && clean.starts_with("NEUTRON_") {
+                    Some("Reserved Neutron configuration key; use the options above.".to_string())
+                } else {
+                    None
+                };
+
+            if let Some(msg) = warning_msg {
+                label.set_text(&msg);
                 entry.set_icon_from_icon_name(gtk4::EntryIconPosition::Secondary, Some("dialog-warning-symbolic"));
                 entry.set_icon_activatable(gtk4::EntryIconPosition::Secondary, false);
                 entry.set_icon_sensitive(gtk4::EntryIconPosition::Secondary, true);
                 entry.set_icon_tooltip_text(gtk4::EntryIconPosition::Secondary, None);
-                entry.add_css_class("warning");
+                entry.add_css_class("env-override-warning");
             } else {
                 if popover.is_visible() {
                     popover.popdown();
                 }
                 entry.set_icon_from_icon_name(gtk4::EntryIconPosition::Secondary, None);
                 entry.set_icon_tooltip_text(gtk4::EntryIconPosition::Secondary, None);
-                entry.remove_css_class("warning");
+                entry.remove_css_class("env-override-warning");
             }
         })
     };
@@ -225,6 +356,198 @@ fn wire_key_warning(entry: &gtk4::Entry) -> Rc<dyn Fn()> {
     update_warning
 }
 
+fn build_readonly_row_widgets(row: ReadonlyEnvRow) -> ReadonlyRowWidgets {
+    let key_box = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(6)
+        .hexpand(true)
+        .valign(gtk4::Align::Center)
+        .build();
+
+    let key_label = gtk4::Label::builder()
+        .halign(gtk4::Align::Start)
+        .valign(gtk4::Align::Center)
+        .hexpand(true)
+        .selectable(true)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .use_markup(true)
+        .css_classes(["monospace"])
+        .build();
+
+    let info_icon = gtk4::Image::builder()
+        .icon_name("dialog-information-symbolic")
+        .pixel_size(14)
+        .valign(gtk4::Align::Center)
+        .halign(gtk4::Align::End)
+        .margin_end(4)
+        .css_classes(["managed-info-icon"])
+        .build();
+
+    let popover = gtk4::Popover::builder()
+        .autohide(false)
+        .can_target(false)
+        .focusable(false)
+        .position(gtk4::PositionType::Top)
+        .css_classes(["warning-popover"])
+        .build();
+    popover.set_parent(&info_icon);
+
+    let popover_label = gtk4::Label::builder()
+        .label(format!("Injected by {}", row.source))
+        .css_classes(["warning-popover-label"])
+        .build();
+    popover.set_child(Some(&popover_label));
+
+    key_box.append(&key_label);
+    key_box.append(&info_icon);
+
+    let val_box = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .hexpand(true)
+        .valign(gtk4::Align::Center)
+        .build();
+
+    let val_label = gtk4::Label::builder()
+        .halign(gtk4::Align::Start)
+        .valign(gtk4::Align::Center)
+        .hexpand(true)
+        .selectable(true)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .use_markup(true)
+        .css_classes(["monospace"])
+        .build();
+    val_box.append(&val_label);
+
+    let key_motion = gtk4::EventControllerMotion::new();
+    let val_motion = gtk4::EventControllerMotion::new();
+    let icon_motion = gtk4::EventControllerMotion::new();
+
+    let is_key_hovered = Rc::new(RefCell::new(false));
+    let is_val_hovered = Rc::new(RefCell::new(false));
+    let is_icon_hovered = Rc::new(RefCell::new(false));
+
+    let update_hover = {
+        let info_icon = info_icon.clone();
+        let is_key_hovered = is_key_hovered.clone();
+        let is_val_hovered = is_val_hovered.clone();
+        let is_icon_hovered = is_icon_hovered.clone();
+        move || {
+            let show = *is_key_hovered.borrow() || *is_val_hovered.borrow() || *is_icon_hovered.borrow();
+            if show {
+                info_icon.add_css_class("show-info");
+            } else {
+                info_icon.remove_css_class("show-info");
+            }
+        }
+    };
+
+    {
+        let is_key_hovered = is_key_hovered.clone();
+        let update_hover = update_hover.clone();
+        key_motion.connect_enter(move |_, _, _| {
+            *is_key_hovered.borrow_mut() = true;
+            update_hover();
+        });
+    }
+    {
+        let is_key_hovered = is_key_hovered;
+        let update_hover = update_hover.clone();
+        key_motion.connect_leave(move |_| {
+            *is_key_hovered.borrow_mut() = false;
+            update_hover();
+        });
+    }
+
+    {
+        let is_val_hovered = is_val_hovered.clone();
+        let update_hover = update_hover.clone();
+        val_motion.connect_enter(move |_, _, _| {
+            *is_val_hovered.borrow_mut() = true;
+            update_hover();
+        });
+    }
+    {
+        let is_val_hovered = is_val_hovered;
+        let update_hover = update_hover.clone();
+        val_motion.connect_leave(move |_| {
+            *is_val_hovered.borrow_mut() = false;
+            update_hover();
+        });
+    }
+
+    {
+        let is_icon_hovered = is_icon_hovered.clone();
+        let update_hover = update_hover.clone();
+        let popover = popover.clone();
+        icon_motion.connect_enter(move |_, _, _| {
+            *is_icon_hovered.borrow_mut() = true;
+            update_hover();
+            if !popover.is_visible() {
+                popover.popup();
+            }
+        });
+    }
+    {
+        let is_icon_hovered = is_icon_hovered;
+        let update_hover = update_hover;
+        let popover = popover.clone();
+        icon_motion.connect_leave(move |_| {
+            *is_icon_hovered.borrow_mut() = false;
+            update_hover();
+            if popover.is_visible() {
+                popover.popdown();
+            }
+        });
+    }
+    {
+        let popover = popover;
+        info_icon.connect_unmap(move |_| {
+            if popover.is_visible() {
+                popover.popdown();
+            }
+        });
+    }
+
+    key_box.add_controller(key_motion);
+    val_box.add_controller(val_motion);
+    info_icon.add_controller(icon_motion);
+
+    ReadonlyRowWidgets {
+        row,
+        key_box,
+        key_label,
+        val_box,
+        val_label,
+        popover_label,
+    }
+}
+
+fn apply_readonly_row_overridden_style(widget: &ReadonlyRowWidgets, overridden: bool) {
+    let escaped_key = gtk4::glib::markup_escape_text(&widget.row.key);
+    let escaped_val = gtk4::glib::markup_escape_text(&widget.row.value);
+    if overridden {
+        widget.key_label.set_markup(&format!("<s>{}</s>", escaped_key));
+        widget.val_label.set_markup(&format!("<s>{}</s>", escaped_val));
+        widget.key_label.add_css_class("dim-label");
+        widget.val_label.add_css_class("dim-label");
+        widget.key_label.add_css_class("strikethrough");
+        widget.val_label.add_css_class("strikethrough");
+        widget
+            .popover_label
+            .set_text(&format!("Injected by {} (overridden)", widget.row.source));
+    } else {
+        widget.key_label.set_markup(&escaped_key);
+        widget.val_label.set_markup(&escaped_val);
+        widget.key_label.remove_css_class("dim-label");
+        widget.val_label.remove_css_class("dim-label");
+        widget.key_label.remove_css_class("strikethrough");
+        widget.val_label.remove_css_class("strikethrough");
+        widget
+            .popover_label
+            .set_text(&format!("Injected by {}", widget.row.source));
+    }
+}
+
 pub fn build_env_group(mgr: &ManagerWindow, idx: usize) -> adw::PreferencesGroup {
     let env_group = adw::PreferencesGroup::builder().title("Environment variables").build();
 
@@ -237,48 +560,14 @@ pub fn build_env_group(mgr: &ManagerWindow, idx: usize) -> adw::PreferencesGroup
 fn build_custom_table(mgr: &ManagerWindow, idx: usize) -> gtk4::Box {
     let is_global = mgr.configs.borrow()[idx].id == "global";
 
-    let inherited_rows: Rc<RefCell<Vec<InheritedRowWidgets>>> = Rc::new(RefCell::new(Vec::new()));
-    let refresh_inherited: Rc<dyn Fn()> = {
-        let inherited_rows = inherited_rows.clone();
-        let configs = mgr.configs.clone();
-        Rc::new(move || {
-            let rows = inherited_rows.borrow();
-            if rows.is_empty() {
-                return;
-            }
-            let c = configs.borrow();
-            let Some(cfg) = c.get(idx) else {
-                return;
-            };
-            let entries = &cfg.entries;
-            for row in rows.iter() {
-                let escaped_key = gtk4::glib::markup_escape_text(&row.key);
-                let escaped_val = gtk4::glib::markup_escape_text(&row.value);
-                if is_key_overridden_in_entries(entries, &row.key) {
-                    row.key_label.set_markup(&format!("<s>{}</s>", escaped_key));
-                    row.val_label.set_markup(&format!("<s>{}</s>", escaped_val));
-                    row.key_label.add_css_class("dim-label");
-                    row.val_label.add_css_class("dim-label");
-                    row.key_label.add_css_class("strikethrough");
-                    row.val_label.add_css_class("strikethrough");
-                    let tip = format!("'{}' is overridden by game configuration", row.key);
-                    row.key_label.set_tooltip_text(Some(&tip));
-                    row.val_label.set_tooltip_text(Some(&tip));
-                } else {
-                    row.key_label.set_markup(&escaped_key);
-                    row.val_label.set_markup(&escaped_val);
-                    row.key_label.remove_css_class("dim-label");
-                    row.val_label.remove_css_class("dim-label");
-                    row.key_label.remove_css_class("strikethrough");
-                    row.val_label.remove_css_class("strikethrough");
-                    row.key_label
-                        .set_tooltip_text(Some("Inherited from global configuration"));
-                    row.val_label
-                        .set_tooltip_text(Some("Inherited from global configuration"));
-                }
-            }
-        })
-    };
+    let (initial_managed, initial_global_custom) = compute_current_env_context(mgr, idx);
+    let initial_readonly = build_ordered_readonly_rows(is_global, &initial_managed, &initial_global_custom);
+
+    let managed_vars_state: Rc<RefCell<Vec<ManagedEnvVar>>> = Rc::new(RefCell::new(initial_managed));
+    let readonly_data_state: Rc<RefCell<Vec<ReadonlyEnvRow>>> = Rc::new(RefCell::new(initial_readonly));
+    let readonly_rows: Rc<RefCell<Vec<ReadonlyRowWidgets>>> = Rc::new(RefCell::new(Vec::new()));
+    let custom_row_widgets: Rc<RefCell<Vec<(gtk4::Widget, gtk4::Widget)>>> = Rc::new(RefCell::new(Vec::new()));
+    let custom_warning_updaters: WarningUpdaterList = Rc::new(RefCell::new(Vec::new()));
 
     let card = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
@@ -314,18 +603,31 @@ fn build_custom_table(mgr: &ManagerWindow, idx: usize) -> gtk4::Box {
     let h_sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
     grid.attach(&h_sep, 0, 1, 2, 1);
 
+    // 1. Initial ordered read-only rows (global wrappers/managed/table, then game wrappers/managed)
+    {
+        let r_data = readonly_data_state.borrow();
+        let mut r_rows = readonly_rows.borrow_mut();
+        for (i, row_data) in r_data.iter().enumerate() {
+            let row_w = build_readonly_row_widgets(row_data.clone());
+            grid.attach(&row_w.key_box, 0, (2 + i) as i32, 1, 1);
+            grid.attach(&row_w.val_box, 1, (2 + i) as i32, 1, 1);
+            r_rows.push(row_w);
+        }
+    }
+
+    // 2. Editable custom rows for the current config (always last in its scope)
     let custom_indices: Vec<usize> = {
         let c = mgr.configs.borrow();
         c[idx]
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| !ManagedFeatures::is_managed_key(e.key.trim()))
+            .filter(|(_, e)| e.is_custom_entry())
             .map(|(i, _)| i)
             .collect()
     };
 
-    let mut row_num = 2;
+    let mut row_num = 2 + readonly_rows.borrow().len() as i32;
     let configs = mgr.configs.clone();
 
     for real_idx in custom_indices {
@@ -335,18 +637,17 @@ fn build_custom_table(mgr: &ManagerWindow, idx: usize) -> gtk4::Box {
             (e.key.clone(), e.value.clone(), e.enabled)
         };
 
-        let check_btn = build_check_button(enabled_val);
-
+        let display_key = format_key_for_entry(&key_val, enabled_val);
         let key_entry = gtk4::Entry::builder()
-            .text(&key_val)
+            .text(&display_key)
             .placeholder_text("KEY")
             .hexpand(true)
             .css_classes(["monospace", "env-key-entry"])
             .valign(gtk4::Align::Center)
             .build();
 
-        let _ = wire_key_warning(&key_entry);
-        let key_overlay = wrap_key_entry_with_check(&key_entry, &check_btn);
+        let update_warning = wire_key_warning(&key_entry, readonly_data_state.clone());
+        custom_warning_updaters.borrow_mut().push(update_warning);
 
         let val_entry = gtk4::Entry::builder()
             .text(&value_val)
@@ -359,8 +660,8 @@ fn build_custom_table(mgr: &ManagerWindow, idx: usize) -> gtk4::Box {
         let delete_btn = build_delete_button();
         let val_overlay = wrap_val_entry_with_delete(&val_entry, &delete_btn);
 
-        apply_disabled_style(&key_entry, &val_entry, &check_btn, enabled_val);
-        update_row_modified_style(&key_entry, &val_entry, &check_btn, &mgr.disk_configs, idx);
+        apply_disabled_style(&key_entry, &val_entry, enabled_val);
+        update_row_modified_style(&key_entry, &val_entry, &mgr.disk_configs, idx);
 
         // Connect in-place edits
         {
@@ -368,38 +669,17 @@ fn build_custom_table(mgr: &ManagerWindow, idx: usize) -> gtk4::Box {
             let ke = key_entry.clone();
             let ve = val_entry.clone();
             let mgr = mgr.clone();
-            let refresh_inh = refresh_inherited.clone();
-            check_btn.connect_toggled(move |btn| {
-                let active = btn.is_active();
-                {
-                    let mut c = configs.borrow_mut();
-                    if let Some(entry) = c[idx].entries.get_mut(real_idx) {
-                        entry.enabled = active;
-                    }
-                }
-                apply_disabled_style(&ke, &ve, btn, active);
-                update_row_modified_style(&ke, &ve, btn, &mgr.disk_configs, idx);
-                refresh_inh();
-                mgr.update_dirty_state();
-            });
-        }
-
-        {
-            let configs = configs.clone();
-            let ke = key_entry.clone();
-            let ve = val_entry.clone();
-            let cb = check_btn.clone();
-            let mgr = mgr.clone();
-            let refresh_inh = refresh_inherited.clone();
             key_entry.connect_changed(move |_| {
+                let (clean_k, enabled) = parse_key_entry_text(&ke.text());
                 {
                     let mut c = configs.borrow_mut();
                     if let Some(entry) = c[idx].entries.get_mut(real_idx) {
-                        entry.key = ke.text().to_string();
+                        entry.key = clean_k;
+                        entry.enabled = enabled;
                     }
                 }
-                update_row_modified_style(&ke, &ve, &cb, &mgr.disk_configs, idx);
-                refresh_inh();
+                apply_disabled_style(&ke, &ve, enabled);
+                update_row_modified_style(&ke, &ve, &mgr.disk_configs, idx);
                 mgr.update_dirty_state();
             });
         }
@@ -408,9 +688,7 @@ fn build_custom_table(mgr: &ManagerWindow, idx: usize) -> gtk4::Box {
             let configs = configs.clone();
             let ke = key_entry.clone();
             let ve = val_entry.clone();
-            let cb = check_btn.clone();
             let mgr = mgr.clone();
-            let refresh_inh = refresh_inherited.clone();
             val_entry.connect_changed(move |_| {
                 {
                     let mut c = configs.borrow_mut();
@@ -418,20 +696,12 @@ fn build_custom_table(mgr: &ManagerWindow, idx: usize) -> gtk4::Box {
                         entry.value = ve.text().to_string();
                     }
                 }
-                update_row_modified_style(&ke, &ve, &cb, &mgr.disk_configs, idx);
-                refresh_inh();
+                update_row_modified_style(&ke, &ve, &mgr.disk_configs, idx);
                 mgr.update_dirty_state();
             });
         }
 
-        wire_row_controls_visibility(
-            &key_overlay,
-            &key_entry,
-            &check_btn,
-            &val_overlay,
-            &val_entry,
-            &delete_btn,
-        );
+        wire_row_controls_visibility(&key_entry, &val_overlay, &val_entry, &delete_btn);
 
         {
             let configs = configs.clone();
@@ -443,145 +713,124 @@ fn build_custom_table(mgr: &ManagerWindow, idx: usize) -> gtk4::Box {
             });
         }
 
-        grid.attach(&key_overlay, 0, row_num, 1, 1);
+        grid.attach(&key_entry, 0, row_num, 1, 1);
         grid.attach(&val_overlay, 1, row_num, 1, 1);
+        custom_row_widgets
+            .borrow_mut()
+            .push((key_entry.upcast(), val_overlay.upcast()));
         row_num += 1;
     }
 
-    attach_empty_row(&grid, row_num, idx, configs, mgr.clone(), refresh_inherited.clone());
+    attach_empty_row(
+        &grid,
+        row_num,
+        idx,
+        configs,
+        mgr.clone(),
+        readonly_data_state.clone(),
+        readonly_rows.clone(),
+        custom_row_widgets.clone(),
+        custom_warning_updaters.clone(),
+    );
 
     card.append(&grid);
 
-    // In game-specific configs, add the inherited variables expander at the end of the card block
-    if !is_global {
-        let global_custom_entries: Vec<EnvEntry> = {
-            let configs = mgr.configs.borrow();
-            configs
-                .iter()
-                .find(|c| c.id == "global")
-                .map(|c| {
-                    c.entries
-                        .iter()
-                        .filter(|e| {
-                            e.enabled && !e.key.trim().is_empty() && !ManagedFeatures::is_managed_key(e.key.trim())
-                        })
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+    // Wire live read-only envvar ordering + override strikethrough + warning sync
+    let refresh_managed: Rc<dyn Fn()> = {
+        let mgr = mgr.clone();
+        let grid = grid.clone();
+        let managed_vars_state = managed_vars_state.clone();
+        let readonly_data_state = readonly_data_state.clone();
+        let readonly_rows = readonly_rows.clone();
+        let custom_row_widgets = custom_row_widgets.clone();
+        let custom_warning_updaters = custom_warning_updaters.clone();
+        Rc::new(move || {
+            let (new_managed, global_custom_entries) = compute_current_env_context(&mgr, idx);
+            let new_readonly = build_ordered_readonly_rows(is_global, &new_managed, &global_custom_entries);
 
-        if !global_custom_entries.is_empty() {
-            let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
-            card.append(&sep);
+            let readonly_changed = new_readonly != *readonly_data_state.borrow();
+            if readonly_changed {
+                let old_len = readonly_rows.borrow().len();
+                let new_len = new_readonly.len();
 
-            let count = global_custom_entries.len();
-            let expander = gtk4::Expander::builder()
-                .expanded(*mgr.inherited_env_expanded.borrow())
-                .margin_top(8)
-                .margin_bottom(10)
-                .margin_start(14)
-                .margin_end(14)
-                .build();
+                {
+                    let mut r_rows = readonly_rows.borrow_mut();
+                    for rw in r_rows.drain(..) {
+                        grid.remove(&rw.key_box);
+                        grid.remove(&rw.val_box);
+                    }
+                }
+
+                if new_len != old_len {
+                    let c_widgets = custom_row_widgets.borrow();
+                    for (w0, w1) in c_widgets.iter() {
+                        grid.remove(w0);
+                        grid.remove(w1);
+                    }
+                }
+
+                {
+                    let mut r_rows = readonly_rows.borrow_mut();
+                    for (i, row_data) in new_readonly.iter().enumerate() {
+                        let rw = build_readonly_row_widgets(row_data.clone());
+                        grid.attach(&rw.key_box, 0, (2 + i) as i32, 1, 1);
+                        grid.attach(&rw.val_box, 1, (2 + i) as i32, 1, 1);
+                        r_rows.push(rw);
+                    }
+                }
+
+                if new_len != old_len {
+                    let c_widgets = custom_row_widgets.borrow();
+                    for (i, (w0, w1)) in c_widgets.iter().enumerate() {
+                        let r = (2 + new_len + i) as i32;
+                        grid.attach(w0, 0, r, 1, 1);
+                        grid.attach(w1, 1, r, 1, 1);
+                    }
+                }
+
+                *readonly_data_state.borrow_mut() = new_readonly;
+            }
+
+            *managed_vars_state.borrow_mut() = new_managed;
+
+            let current_custom_entries = {
+                let configs = mgr.configs.borrow();
+                configs
+                    .get(idx)
+                    .map(|c| {
+                        c.entries
+                            .iter()
+                            .filter(|e| e.is_custom_entry())
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            };
 
             {
-                let expanded_state = mgr.inherited_env_expanded.clone();
-                expander.connect_expanded_notify(move |exp| {
-                    *expanded_state.borrow_mut() = exp.is_expanded();
-                });
+                let m_vars = managed_vars_state.borrow();
+                let r_rows = readonly_rows.borrow();
+                for rw in r_rows.iter() {
+                    let overridden =
+                        is_readonly_row_overridden(&rw.row, &current_custom_entries, &global_custom_entries, &m_vars);
+                    apply_readonly_row_overridden_style(rw, overridden);
+                }
             }
 
-            let header_box = gtk4::Box::builder()
-                .orientation(gtk4::Orientation::Horizontal)
-                .spacing(6)
-                .build();
-
-            let title_label = gtk4::Label::builder()
-                .label("Inherited global variables")
-                .halign(gtk4::Align::Start)
-                .build();
-
-            let count_label = gtk4::Label::builder()
-                .label(format!("({} variable{})", count, if count == 1 { "" } else { "s" }))
-                .css_classes(["dim-label"])
-                .halign(gtk4::Align::Start)
-                .build();
-
-            header_box.append(&title_label);
-            header_box.append(&count_label);
-            expander.set_label_widget(Some(&header_box));
-
-            let inh_grid = gtk4::Grid::builder()
-                .column_homogeneous(true)
-                .column_spacing(12)
-                .row_spacing(8)
-                .margin_top(10)
-                .margin_bottom(6)
-                .build();
-
-            let key_hdr = gtk4::Label::builder()
-                .label("VARIABLE")
-                .halign(gtk4::Align::Start)
-                .hexpand(true)
-                .css_classes(["heading", "dim-label", "table-header"])
-                .build();
-            let val_hdr = gtk4::Label::builder()
-                .label("VALUE")
-                .halign(gtk4::Align::Start)
-                .hexpand(true)
-                .css_classes(["heading", "dim-label", "table-header"])
-                .build();
-
-            inh_grid.attach(&key_hdr, 0, 0, 1, 1);
-            inh_grid.attach(&val_hdr, 1, 0, 1, 1);
-
-            let sub_sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
-            inh_grid.attach(&sub_sep, 0, 1, 2, 1);
-
-            for (g_idx, g_entry) in global_custom_entries.iter().enumerate() {
-                let key_label = gtk4::Label::builder()
-                    .halign(gtk4::Align::Start)
-                    .valign(gtk4::Align::Center)
-                    .hexpand(true)
-                    .selectable(true)
-                    .use_markup(true)
-                    .css_classes(["monospace"])
-                    .build();
-
-                let val_label = gtk4::Label::builder()
-                    .halign(gtk4::Align::Start)
-                    .valign(gtk4::Align::Center)
-                    .hexpand(true)
-                    .selectable(true)
-                    .use_markup(true)
-                    .css_classes(["monospace"])
-                    .build();
-
-                inh_grid.attach(&key_label, 0, (g_idx + 2) as i32, 1, 1);
-                inh_grid.attach(&val_label, 1, (g_idx + 2) as i32, 1, 1);
-
-                inherited_rows.borrow_mut().push(InheritedRowWidgets {
-                    key: g_entry.key.clone(),
-                    value: g_entry.value.clone(),
-                    key_label,
-                    val_label,
-                });
+            for updater in custom_warning_updaters.borrow().iter() {
+                updater();
             }
+        })
+    };
 
-            refresh_inherited();
-
-            expander.set_child(Some(&inh_grid));
-            card.append(&expander);
-        }
-    }
+    refresh_managed();
+    *mgr.env_managed_refresh.borrow_mut() = Some(refresh_managed);
 
     card
 }
 
 fn wire_row_controls_visibility(
-    key_overlay: &gtk4::Overlay,
     key_entry: &gtk4::Entry,
-    check_btn: &gtk4::CheckButton,
     val_overlay: &gtk4::Overlay,
     val_entry: &gtk4::Entry,
     delete_btn: &gtk4::Button,
@@ -591,9 +840,9 @@ fn wire_row_controls_visibility(
     let key_motion = gtk4::EventControllerMotion::new();
     let val_motion = gtk4::EventControllerMotion::new();
 
-    key_overlay.add_controller(key_focus.clone());
+    key_entry.add_controller(key_focus.clone());
     val_overlay.add_controller(val_focus.clone());
-    key_overlay.add_controller(key_motion.clone());
+    key_entry.add_controller(key_motion.clone());
     val_overlay.add_controller(val_motion.clone());
 
     let is_key_focused = Rc::new(RefCell::new(
@@ -606,8 +855,6 @@ fn wire_row_controls_visibility(
     let is_val_hovered = Rc::new(RefCell::new(val_motion.contains_pointer()));
 
     let update_controls = {
-        let key_entry = key_entry.clone();
-        let check_btn = check_btn.clone();
         let val_entry = val_entry.clone();
         let delete_btn = delete_btn.clone();
         let is_key_focused = is_key_focused.clone();
@@ -626,19 +873,11 @@ fn wire_row_controls_visibility(
                 delete_btn.add_css_class("show-trash");
                 delete_btn.set_can_target(true);
                 delete_btn.set_focusable(true);
-                key_entry.add_css_class("show-check");
-                check_btn.add_css_class("show-check");
-                check_btn.set_can_target(true);
-                check_btn.set_focusable(true);
             } else {
                 val_entry.remove_css_class("show-trash");
                 delete_btn.remove_css_class("show-trash");
                 delete_btn.set_can_target(false);
                 delete_btn.set_focusable(false);
-                key_entry.remove_css_class("show-check");
-                check_btn.remove_css_class("show-check");
-                check_btn.set_can_target(false);
-                check_btn.set_focusable(false);
             }
         }
     };
@@ -714,16 +953,18 @@ fn wire_row_controls_visibility(
     update_controls();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attach_empty_row(
     grid: &gtk4::Grid,
     row_num: i32,
     config_idx: usize,
     configs: Rc<RefCell<Vec<GameConfig>>>,
     mgr: ManagerWindow,
-    refresh_inherited: Rc<dyn Fn()>,
+    readonly_data_state: Rc<RefCell<Vec<ReadonlyEnvRow>>>,
+    readonly_rows: Rc<RefCell<Vec<ReadonlyRowWidgets>>>,
+    custom_row_widgets: Rc<RefCell<Vec<(gtk4::Widget, gtk4::Widget)>>>,
+    custom_warning_updaters: WarningUpdaterList,
 ) {
-    let empty_check = build_check_button(true);
-
     let empty_key = gtk4::Entry::builder()
         .placeholder_text("NEW_VARIABLE")
         .hexpand(true)
@@ -731,8 +972,8 @@ fn attach_empty_row(
         .valign(gtk4::Align::Center)
         .build();
 
-    let update_empty_warning = wire_key_warning(&empty_key);
-    let empty_key_overlay = wrap_key_entry_with_check(&empty_key, &empty_check);
+    let update_empty_warning = wire_key_warning(&empty_key, readonly_data_state.clone());
+    custom_warning_updaters.borrow_mut().push(update_empty_warning.clone());
 
     let empty_val = gtk4::Entry::builder()
         .placeholder_text("VALUE")
@@ -744,8 +985,11 @@ fn attach_empty_row(
     let empty_delete_btn = build_delete_button();
     let empty_val_overlay = wrap_val_entry_with_delete(&empty_val, &empty_delete_btn);
 
-    grid.attach(&empty_key_overlay, 0, row_num, 1, 1);
+    grid.attach(&empty_key, 0, row_num, 1, 1);
     grid.attach(&empty_val_overlay, 1, row_num, 1, 1);
+    custom_row_widgets
+        .borrow_mut()
+        .push((empty_key.clone().upcast(), empty_val_overlay.clone().upcast()));
 
     let committed = Rc::new(RefCell::new(false));
     let grid_clone = grid.clone();
@@ -753,48 +997,44 @@ fn attach_empty_row(
     let on_input: Rc<dyn Fn()> = {
         let configs = configs.clone();
         let mgr = mgr.clone();
-        let empty_check = empty_check.clone();
         let empty_key = empty_key.clone();
-        let empty_key_overlay = empty_key_overlay.clone();
         let empty_val = empty_val.clone();
         let empty_val_overlay = empty_val_overlay.clone();
         let empty_delete_btn = empty_delete_btn.clone();
         let committed = committed.clone();
         let grid = grid_clone;
         let update_empty_warning = update_empty_warning.clone();
-        let refresh_inherited = refresh_inherited.clone();
+        let readonly_data_state = readonly_data_state.clone();
+        let readonly_rows = readonly_rows.clone();
+        let custom_row_widgets = custom_row_widgets.clone();
+        let custom_warning_updaters = custom_warning_updaters.clone();
 
         Rc::new(move || {
             if *committed.borrow() {
                 return;
             }
 
-            let k = empty_key.text().to_string();
+            let raw_k = empty_key.text().to_string();
             let v = empty_val.text().to_string();
 
-            if !k.is_empty() || !v.is_empty() {
+            if !raw_k.is_empty() || !v.is_empty() {
                 *committed.borrow_mut() = true;
 
+                let (clean_k, enabled) = parse_key_entry_text(&raw_k);
                 let new_real_idx = configs.borrow()[config_idx].entries.len();
                 configs.borrow_mut()[config_idx].entries.push(EnvEntry {
-                    key: k,
+                    key: clean_k,
                     value: v,
-                    enabled: true,
+                    enabled,
+                    is_custom: true,
                     comment_above: None,
                 });
 
-                apply_disabled_style(&empty_key, &empty_val, &empty_check, true);
-                update_row_modified_style(&empty_key, &empty_val, &empty_check, &mgr.disk_configs, config_idx);
+                apply_disabled_style(&empty_key, &empty_val, enabled);
+                update_row_modified_style(&empty_key, &empty_val, &mgr.disk_configs, config_idx);
                 update_empty_warning();
 
-                wire_row_controls_visibility(
-                    &empty_key_overlay,
-                    &empty_key,
-                    &empty_check,
-                    &empty_val_overlay,
-                    &empty_val,
-                    &empty_delete_btn,
-                );
+                wire_row_controls_visibility(&empty_key, &empty_val_overlay, &empty_val, &empty_delete_btn);
 
                 {
                     let configs = configs.clone();
@@ -811,38 +1051,17 @@ fn attach_empty_row(
                     let ke = empty_key.clone();
                     let ve = empty_val.clone();
                     let mgr = mgr.clone();
-                    let refresh_inh = refresh_inherited.clone();
-                    empty_check.connect_toggled(move |btn| {
-                        let active = btn.is_active();
-                        {
-                            let mut c = configs.borrow_mut();
-                            if let Some(entry) = c[config_idx].entries.get_mut(new_real_idx) {
-                                entry.enabled = active;
-                            }
-                        }
-                        apply_disabled_style(&ke, &ve, btn, active);
-                        update_row_modified_style(&ke, &ve, btn, &mgr.disk_configs, config_idx);
-                        refresh_inh();
-                        mgr.update_dirty_state();
-                    });
-                }
-
-                {
-                    let configs = configs.clone();
-                    let ke = empty_key.clone();
-                    let ve = empty_val.clone();
-                    let cb = empty_check.clone();
-                    let mgr = mgr.clone();
-                    let refresh_inh = refresh_inherited.clone();
                     empty_key.connect_changed(move |_| {
+                        let (clean_k, enabled) = parse_key_entry_text(&ke.text());
                         {
                             let mut c = configs.borrow_mut();
                             if let Some(entry) = c[config_idx].entries.get_mut(new_real_idx) {
-                                entry.key = ke.text().to_string();
+                                entry.key = clean_k;
+                                entry.enabled = enabled;
                             }
                         }
-                        update_row_modified_style(&ke, &ve, &cb, &mgr.disk_configs, config_idx);
-                        refresh_inh();
+                        apply_disabled_style(&ke, &ve, enabled);
+                        update_row_modified_style(&ke, &ve, &mgr.disk_configs, config_idx);
                         mgr.update_dirty_state();
                     });
                 }
@@ -850,9 +1069,7 @@ fn attach_empty_row(
                     let configs = configs.clone();
                     let ke = empty_key.clone();
                     let ve = empty_val.clone();
-                    let cb = empty_check.clone();
                     let mgr = mgr.clone();
-                    let refresh_inh = refresh_inherited.clone();
                     empty_val.connect_changed(move |_| {
                         {
                             let mut c = configs.borrow_mut();
@@ -860,21 +1077,23 @@ fn attach_empty_row(
                                 entry.value = ve.text().to_string();
                             }
                         }
-                        update_row_modified_style(&ke, &ve, &cb, &mgr.disk_configs, config_idx);
-                        refresh_inh();
+                        update_row_modified_style(&ke, &ve, &mgr.disk_configs, config_idx);
                         mgr.update_dirty_state();
                     });
                 }
 
-                refresh_inherited();
                 mgr.update_dirty_state();
+                let next_row = (2 + readonly_rows.borrow().len() + custom_row_widgets.borrow().len()) as i32;
                 attach_empty_row(
                     &grid,
-                    row_num + 1,
+                    next_row,
                     config_idx,
                     configs.clone(),
                     mgr.clone(),
-                    refresh_inherited.clone(),
+                    readonly_data_state.clone(),
+                    readonly_rows.clone(),
+                    custom_row_widgets.clone(),
+                    custom_warning_updaters.clone(),
                 );
             }
         })
@@ -887,5 +1106,148 @@ fn attach_empty_row(
     {
         let on_input = on_input;
         empty_val.connect_changed(move |_| on_input());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_custom(key: &str, value: &str, enabled: bool) -> EnvEntry {
+        EnvEntry {
+            key: key.to_string(),
+            value: value.to_string(),
+            enabled,
+            is_custom: true,
+            comment_above: None,
+        }
+    }
+
+    #[test]
+    fn test_parse_key_entry_text() {
+        assert_eq!(parse_key_entry_text("DXVK_HUD"), ("DXVK_HUD".to_string(), true));
+        assert_eq!(parse_key_entry_text("#DXVK_HUD"), ("DXVK_HUD".to_string(), false));
+        assert_eq!(parse_key_entry_text("# DXVK_HUD"), ("DXVK_HUD".to_string(), false));
+        assert_eq!(parse_key_entry_text("  #DXVK_HUD"), ("DXVK_HUD".to_string(), false));
+        assert_eq!(parse_key_entry_text("##DXVK_HUD"), ("DXVK_HUD".to_string(), false));
+        assert_eq!(parse_key_entry_text("#"), ("".to_string(), false));
+        assert_eq!(parse_key_entry_text(""), ("".to_string(), true));
+    }
+
+    #[test]
+    fn test_format_key_for_entry() {
+        assert_eq!(format_key_for_entry("DXVK_HUD", true), "DXVK_HUD");
+        assert_eq!(format_key_for_entry("DXVK_HUD", false), "#DXVK_HUD");
+        assert_eq!(format_key_for_entry("#DXVK_HUD", false), "#DXVK_HUD");
+        assert_eq!(format_key_for_entry("", false), "#");
+    }
+
+    #[test]
+    fn test_build_ordered_readonly_rows_and_overrides() {
+        let managed_vars = vec![
+            ManagedEnvVar {
+                key: "MANGOHUD_CONFIG".to_string(),
+                value: "fps".to_string(),
+                source: "MangoHud (Global)".to_string(),
+                category: ManagedCategory::Wrapper,
+                from_game_override: false,
+            },
+            ManagedEnvVar {
+                key: "MESA_SHADER_CACHE_MAX_SIZE".to_string(),
+                value: "10240M".to_string(),
+                source: "Shader cache size (Global)".to_string(),
+                category: ManagedCategory::ManagedConfig,
+                from_game_override: false,
+            },
+            ManagedEnvVar {
+                key: "ENABLE_GAMESCOPE_WSI".to_string(),
+                value: "1".to_string(),
+                source: "GameScope (Game override)".to_string(),
+                category: ManagedCategory::Wrapper,
+                from_game_override: true,
+            },
+            ManagedEnvVar {
+                key: "PROTON_DLSS_UPGRADE".to_string(),
+                value: "1".to_string(),
+                source: "DLSS overrides (Game override)".to_string(),
+                category: ManagedCategory::ManagedConfig,
+                from_game_override: true,
+            },
+        ];
+        let global_custom = vec![
+            mk_custom("DXVK_HDR", "1", true),
+            mk_custom("DISABLED_VAR", "0", false),
+            mk_custom("ENABLE_GAMESCOPE_WSI", "0", true),
+        ];
+
+        // Game view ordering:
+        // 1. Global (wrappers -> managed -> envvar table)
+        // 2. Game override (wrappers -> managed -> [game editable table])
+        let game_rows = build_ordered_readonly_rows(false, &managed_vars, &global_custom);
+        let keys: Vec<&str> = game_rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "MANGOHUD_CONFIG",
+                "MESA_SHADER_CACHE_MAX_SIZE",
+                "DXVK_HDR",
+                "ENABLE_GAMESCOPE_WSI",
+                "ENABLE_GAMESCOPE_WSI",
+                "PROTON_DLSS_UPGRADE",
+            ]
+        );
+
+        // Global view ordering: wrappers -> managed configs (no game rows or duplicate global custom rows)
+        let global_rows = build_ordered_readonly_rows(true, &managed_vars[..2], &global_custom);
+        let g_keys: Vec<&str> = global_rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(g_keys, vec!["MANGOHUD_CONFIG", "MESA_SHADER_CACHE_MAX_SIZE"]);
+
+        // Override detection across layers
+        let game_custom = vec![
+            mk_custom("DXVK_HDR", "0", true),
+            mk_custom("PROTON_DLSS_UPGRADE", "0", true),
+        ];
+        assert!(!is_readonly_row_overridden(
+            &game_rows[0],
+            &game_custom,
+            &global_custom,
+            &managed_vars
+        )); // MANGOHUD_CONFIG (Global wrapper)
+        assert!(is_readonly_row_overridden(
+            &game_rows[2],
+            &game_custom,
+            &global_custom,
+            &managed_vars
+        )); // DXVK_HDR (Global custom) overridden by game custom
+        assert!(is_readonly_row_overridden(
+            &game_rows[3],
+            &game_custom,
+            &global_custom,
+            &managed_vars
+        )); // ENABLE_GAMESCOPE_WSI (Global custom) overridden by game wrapper
+        assert!(!is_readonly_row_overridden(
+            &game_rows[4],
+            &game_custom,
+            &global_custom,
+            &managed_vars
+        )); // ENABLE_GAMESCOPE_WSI (Game wrapper) NOT overridden by global custom
+        assert!(is_readonly_row_overridden(
+            &game_rows[5],
+            &game_custom,
+            &global_custom,
+            &managed_vars
+        )); // PROTON_DLSS_UPGRADE (Game managed) overridden by game custom
+
+        // Warning detection matches both global custom envvars (e.g. DXVK_HDR / POTATO) and managed configs.
+        assert_eq!(
+            readonly_row_for_custom_key("DXVK_HDR", true, &game_rows),
+            Some(&game_rows[2])
+        );
+        assert_eq!(
+            readonly_row_for_custom_key("PROTON_DLSS_UPGRADE", true, &game_rows),
+            Some(&game_rows[5])
+        );
+        assert_eq!(readonly_row_for_custom_key("DXVK_HDR", false, &game_rows), None);
+        assert_eq!(readonly_row_for_custom_key("UNRELATED", true, &game_rows), None);
     }
 }
