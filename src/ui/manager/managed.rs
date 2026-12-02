@@ -2097,6 +2097,8 @@ fn build_dlss_row(
     global_managed: Option<&ManagedFeatures>,
     is_global: bool,
 ) -> adw::ExpanderRow {
+    use crate::config::DlssUpgradeMode;
+
     let disk_dlss = disk_managed.dlss.clone();
 
     let default_dlss = crate::config::DlssSettings::default();
@@ -2105,21 +2107,42 @@ fn build_dlss_row(
 
     let expander = adw::ExpanderRow::builder().title("DLSS overrides").build();
 
-    // 1. DLSS Upgrade
+    // 1. DLSS Upgrade (mutually exclusive: Off / NGX Updater / Proton DLSS Upgrade)
     let upgrade_row = adw::ActionRow::builder().title("DLSS upgrade").build();
-    let (upgrade_dd, upgrade_vals) =
-        create_dlss_bool_dropdown(is_global, initial_dlss.upgrade, global_dlss.upgrade == Some(true));
+    let init_upgrade_key = if is_global {
+        Some(initial_dlss.upgrade.unwrap_or(DlssUpgradeMode::Off).as_key())
+    } else {
+        initial_dlss.upgrade.map(|m| m.as_key())
+    };
+    let (upgrade_dd, upgrade_keys) = create_preset_dropdown(
+        crate::config::DLSS_UPGRADE_OPTIONS,
+        init_upgrade_key,
+        (!is_global).then(|| global_dlss.upgrade.unwrap_or(DlssUpgradeMode::Off).as_key()),
+    );
     upgrade_row.add_suffix(&upgrade_dd);
     expander.add_row(&upgrade_row);
 
-    // 2. DLSS Indicator
+    // 2. Streamline Upgrade
+    let streamline_row = adw::ActionRow::builder()
+        .title("Streamline upgrade")
+        .subtitle("Upgrade sl.*.dll SDK (GE-Proton 11-12+; opt-in middleware)")
+        .build();
+    let (streamline_dd, streamline_vals) = create_dlss_bool_dropdown(
+        is_global,
+        initial_dlss.streamline_upgrade,
+        global_dlss.streamline_upgrade == Some(true),
+    );
+    streamline_row.add_suffix(&streamline_dd);
+    expander.add_row(&streamline_row);
+
+    // 3. DLSS Indicator
     let indicator_row = adw::ActionRow::builder().title("DLSS indicator").build();
     let (indicator_dd, indicator_vals) =
         create_dlss_bool_dropdown(is_global, initial_dlss.indicator, global_dlss.indicator == Some(true));
     indicator_row.add_suffix(&indicator_dd);
     expander.add_row(&indicator_row);
 
-    // 3. Super resolution model
+    // 4. Super resolution model
     let sr_row = adw::ActionRow::builder().title("Super resolution model").build();
     let (sr_dropdown, sr_keys) = create_preset_dropdown(
         crate::config::DLSS_SR_PRESETS,
@@ -2129,7 +2152,7 @@ fn build_dlss_row(
     sr_row.add_suffix(&sr_dropdown);
     expander.add_row(&sr_row);
 
-    // 4. Ray reconstruction model
+    // 5. Ray reconstruction model
     let rr_row = adw::ActionRow::builder().title("Ray reconstruction model").build();
     let (rr_dropdown, rr_keys) = create_preset_dropdown(
         crate::config::DLSS_RR_PRESETS,
@@ -2139,7 +2162,7 @@ fn build_dlss_row(
     rr_row.add_suffix(&rr_dropdown);
     expander.add_row(&rr_row);
 
-    // 5. Frame generation model (only if GPU supports it)
+    // 6. Frame generation model (only if GPU supports it)
     let has_fg = crate::config::supports_dlss_frame_generation();
     let (fg_row_opt, fg_dropdown_opt, fg_keys_opt) = if has_fg {
         let fg_row = adw::ActionRow::builder().title("Frame generation model").build();
@@ -2155,13 +2178,31 @@ fn build_dlss_row(
         (None, None, None)
     };
 
+    // 7. Multi-Frame Generation (RTX 50+ / Blackwell)
+    let has_mfg = crate::config::supports_dlss_multi_frame_generation();
+    let (mfg_row_opt, mfg_dropdown_opt, mfg_keys_opt) = if has_mfg {
+        let mfg_row = adw::ActionRow::builder().title("Multi-Frame Generation").build();
+        let (mfg_dropdown, mfg_keys) = create_preset_dropdown(
+            crate::config::DLSS_MFG_PRESETS,
+            initial_dlss.multi_frame_generation.as_deref(),
+            (!is_global).then(|| global_dlss.multi_frame_generation.as_deref().unwrap_or("")),
+        );
+        mfg_row.add_suffix(&mfg_dropdown);
+        expander.add_row(&mfg_row);
+        (Some(mfg_row), Some(mfg_dropdown), Some(mfg_keys))
+    } else {
+        (None, None, None)
+    };
+
     let apply_modified_styles = {
         let expander = expander.clone();
         let upgrade_row = upgrade_row.clone();
+        let streamline_row = streamline_row.clone();
         let indicator_row = indicator_row.clone();
         let sr_row = sr_row.clone();
         let rr_row = rr_row.clone();
         let fg_row_opt = fg_row_opt.clone();
+        let mfg_row_opt = mfg_row_opt.clone();
         let disk_norm = disk_dlss.clone().unwrap_or_default();
         move |cur: &crate::config::DlssSettings| {
             let toggle = |w: &gtk4::Widget, modified: bool| {
@@ -2173,6 +2214,10 @@ fn build_dlss_row(
             };
             toggle(expander.upcast_ref(), cur != &disk_norm);
             toggle(upgrade_row.upcast_ref(), cur.upgrade != disk_norm.upgrade);
+            toggle(
+                streamline_row.upcast_ref(),
+                cur.streamline_upgrade != disk_norm.streamline_upgrade,
+            );
             toggle(indicator_row.upcast_ref(), cur.indicator != disk_norm.indicator);
             toggle(sr_row.upcast_ref(), cur.super_resolution != disk_norm.super_resolution);
             toggle(
@@ -2182,6 +2227,12 @@ fn build_dlss_row(
             if let Some(ref fg_row) = fg_row_opt {
                 toggle(fg_row.upcast_ref(), cur.frame_generation != disk_norm.frame_generation);
             }
+            if let Some(ref mfg_row) = mfg_row_opt {
+                toggle(
+                    mfg_row.upcast_ref(),
+                    cur.multi_frame_generation != disk_norm.multi_frame_generation,
+                );
+            }
         }
     };
 
@@ -2190,18 +2241,36 @@ fn build_dlss_row(
     let update_state = {
         let mgr = mgr.clone();
         let upgrade_dd = upgrade_dd.clone();
+        let streamline_dd = streamline_dd.clone();
         let indicator_dd = indicator_dd.clone();
         let sr_dropdown = sr_dropdown.clone();
         let rr_dropdown = rr_dropdown.clone();
         let fg_dropdown_opt = fg_dropdown_opt.clone();
-        let upgrade_vals = upgrade_vals;
+        let mfg_dropdown_opt = mfg_dropdown_opt.clone();
+        let upgrade_keys = upgrade_keys;
+        let streamline_vals = streamline_vals;
         let indicator_vals = indicator_vals;
         let sr_keys = sr_keys;
         let rr_keys = rr_keys;
         let fg_keys_opt = fg_keys_opt;
+        let mfg_keys_opt = mfg_keys_opt;
 
         move || {
-            let upgrade = upgrade_vals.get(upgrade_dd.selected() as usize).copied().flatten();
+            let upgrade = upgrade_keys
+                .get(upgrade_dd.selected() as usize)
+                .and_then(|k| k.as_deref())
+                .and_then(|k| {
+                    let mode = DlssUpgradeMode::from_key(k);
+                    if is_global && mode == DlssUpgradeMode::Off {
+                        None
+                    } else {
+                        Some(mode)
+                    }
+                });
+            let streamline_upgrade = streamline_vals
+                .get(streamline_dd.selected() as usize)
+                .copied()
+                .flatten();
             let indicator = indicator_vals.get(indicator_dd.selected() as usize).copied().flatten();
             let super_resolution = sr_keys.get(sr_dropdown.selected() as usize).cloned().flatten();
             let ray_reconstruction = rr_keys.get(rr_dropdown.selected() as usize).cloned().flatten();
@@ -2210,13 +2279,20 @@ fn build_dlss_row(
             } else {
                 None
             };
+            let multi_frame_generation = if let (Some(mfg_dd), Some(mfg_k)) = (&mfg_dropdown_opt, &mfg_keys_opt) {
+                mfg_k.get(mfg_dd.selected() as usize).cloned().flatten()
+            } else {
+                None
+            };
 
             let new_settings = crate::config::DlssSettings {
                 upgrade,
+                streamline_upgrade,
                 indicator,
                 super_resolution,
                 ray_reconstruction,
                 frame_generation,
+                multi_frame_generation,
             };
 
             apply_modified_styles(&new_settings);
@@ -2234,10 +2310,12 @@ fn build_dlss_row(
 
     for dd in [
         Some(&upgrade_dd),
+        Some(&streamline_dd),
         Some(&indicator_dd),
         Some(&sr_dropdown),
         Some(&rr_dropdown),
         fg_dropdown_opt.as_ref(),
+        mfg_dropdown_opt.as_ref(),
     ]
     .into_iter()
     .flatten()

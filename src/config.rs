@@ -471,18 +471,46 @@ where
     let global_dlss = global_mf.dlss.as_ref();
     let game_dlss = game_mf.and_then(|g| g.dlss.as_ref());
 
+    // Mutual-exclusion rule: never combine PROTON_ENABLE_NGX_UPDATER and PROTON_DLSS_UPGRADE.
     let (upgrade, upgrade_from_game) = match game_dlss.and_then(|d| d.upgrade) {
         Some(v) => (v, true),
-        None => (global_dlss.and_then(|d| d.upgrade).unwrap_or(false), false),
+        None => (
+            global_dlss.and_then(|d| d.upgrade).unwrap_or(DlssUpgradeMode::Off),
+            false,
+        ),
     };
-    if upgrade {
-        push_var(
+    match upgrade {
+        DlssUpgradeMode::NgxUpdater => push_var(
+            &mut vars,
+            "PROTON_ENABLE_NGX_UPDATER",
+            "1".to_string(),
+            "DLSS overrides (DLSS upgrade)",
+            ManagedCategory::ManagedConfig,
+            upgrade_from_game,
+        ),
+        DlssUpgradeMode::ProtonUpgrade => push_var(
             &mut vars,
             "PROTON_DLSS_UPGRADE",
             "1".to_string(),
             "DLSS overrides (DLSS upgrade)",
             ManagedCategory::ManagedConfig,
             upgrade_from_game,
+        ),
+        DlssUpgradeMode::Off => {}
+    }
+
+    let (streamline_upgrade, streamline_from_game) = match game_dlss.and_then(|d| d.streamline_upgrade) {
+        Some(v) => (v, true),
+        None => (global_dlss.and_then(|d| d.streamline_upgrade).unwrap_or(false), false),
+    };
+    if streamline_upgrade {
+        push_var(
+            &mut vars,
+            "PROTON_STREAMLINE_UPGRADE",
+            "1".to_string(),
+            "DLSS overrides (Streamline upgrade)",
+            ManagedCategory::ManagedConfig,
+            streamline_from_game,
         );
     }
 
@@ -501,6 +529,7 @@ where
         );
     }
 
+    let mut fg_override_emitted = false;
     for (game_opt, global_opt, override_key, preset_key, label) in [
         (
             game_dlss.and_then(|d| d.super_resolution.as_deref()),
@@ -529,6 +558,9 @@ where
             None => (global_opt.unwrap_or(""), false),
         };
         if !preset.is_empty() {
+            if override_key == "DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE" {
+                fg_override_emitted = true;
+            }
             push_var(
                 &mut vars,
                 override_key,
@@ -546,6 +578,36 @@ where
                 from_game,
             );
         }
+    }
+
+    let (mfg, mfg_from_game) = match game_dlss.and_then(|d| d.multi_frame_generation.as_deref()) {
+        Some(v) => (v, true),
+        None => (
+            global_dlss
+                .and_then(|d| d.multi_frame_generation.as_deref())
+                .unwrap_or(""),
+            false,
+        ),
+    };
+    if !mfg.is_empty() {
+        if !fg_override_emitted {
+            push_var(
+                &mut vars,
+                "DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE",
+                "on".to_string(),
+                "DLSS overrides (Multi-Frame Generation)",
+                ManagedCategory::ManagedConfig,
+                mfg_from_game,
+            );
+        }
+        push_var(
+            &mut vars,
+            "DXVK_NVAPI_DRS_NGX_DLSSG_MULTI_FRAME_COUNT",
+            mfg.to_string(),
+            "DLSS overrides (Multi-Frame Generation)",
+            ManagedCategory::ManagedConfig,
+            mfg_from_game,
+        );
     }
 
     vars
@@ -618,22 +680,51 @@ pub fn compute_effective_envvars_from_dir(config_dir: &Path, app_id: &str) -> Ve
     env_map.into_iter().collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DlssUpgradeMode {
+    Off,
+    NgxUpdater,
+    ProtonUpgrade,
+}
+
+impl DlssUpgradeMode {
+    pub fn as_key(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::NgxUpdater => "ngx",
+            Self::ProtonUpgrade => "proton",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "ngx" => Self::NgxUpdater,
+            "proton" => Self::ProtonUpgrade,
+            _ => Self::Off,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DlssSettings {
-    pub upgrade: Option<bool>,
+    pub upgrade: Option<DlssUpgradeMode>,
+    pub streamline_upgrade: Option<bool>,
     pub indicator: Option<bool>,
     pub super_resolution: Option<String>,
     pub ray_reconstruction: Option<String>,
     pub frame_generation: Option<String>,
+    pub multi_frame_generation: Option<String>,
 }
 
 impl DlssSettings {
     pub fn is_empty(&self) -> bool {
         self.upgrade.is_none()
+            && self.streamline_upgrade.is_none()
             && self.indicator.is_none()
             && self.super_resolution.is_none()
             && self.ray_reconstruction.is_none()
             && self.frame_generation.is_none()
+            && self.multi_frame_generation.is_none()
     }
 }
 
@@ -643,6 +734,24 @@ pub struct DlssPresetOption {
     pub title: &'static str,
     pub note: &'static str,
 }
+
+pub const DLSS_UPGRADE_OPTIONS: &[DlssPresetOption] = &[
+    DlssPresetOption {
+        key: "off",
+        title: "Off",
+        note: "Use game/Proton default",
+    },
+    DlssPresetOption {
+        key: "ngx",
+        title: "NGX Updater",
+        note: "Driver OTA · official Proton, anti-cheat safe",
+    },
+    DlssPresetOption {
+        key: "proton",
+        title: "Proton DLSS Upgrade",
+        note: "Wine DLL redirection · GE-Proton / CachyOS",
+    },
+];
 
 pub const DLSS_SR_PRESETS: &[DlssPresetOption] = &[
     DlssPresetOption {
@@ -673,12 +782,12 @@ pub const DLSS_SR_PRESETS: &[DlssPresetOption] = &[
     DlssPresetOption {
         key: "render_preset_k",
         title: "Preset K",
-        note: "Transformer 1st gen",
+        note: "Transformer 1st gen (fast on RTX 20/30)",
     },
     DlssPresetOption {
         key: "render_preset_m",
         title: "Preset M",
-        note: "Transformer 2nd gen",
+        note: "Transformer 2nd gen (DLSS 4.5 FP8)",
     },
 ];
 
@@ -740,6 +849,29 @@ pub const DLSS_FG_PRESETS: &[DlssPresetOption] = &[
         key: "render_preset_d",
         title: "Preset D",
         note: "Transformer frame generation",
+    },
+];
+
+pub const DLSS_MFG_PRESETS: &[DlssPresetOption] = &[
+    DlssPresetOption {
+        key: "",
+        title: "Default",
+        note: "Application controlled",
+    },
+    DlssPresetOption {
+        key: "1",
+        title: "2x",
+        note: "1 extra generated frame (RTX 50+)",
+    },
+    DlssPresetOption {
+        key: "2",
+        title: "3x",
+        note: "2 extra generated frames (RTX 50+)",
+    },
+    DlssPresetOption {
+        key: "3",
+        title: "4x",
+        note: "3 extra generated frames (RTX 50+)",
     },
 ];
 
@@ -818,6 +950,18 @@ pub fn is_frame_generation_capable_model(model: &str) -> bool {
         || lower.contains("rtx 60")
         || lower.contains("ada generation")
         || lower.contains("blackwell")
+}
+
+pub fn supports_dlss_multi_frame_generation() -> bool {
+    if let Some(model) = get_nvidia_gpu_model() {
+        return is_multi_frame_generation_capable_model(&model);
+    }
+    false
+}
+
+pub fn is_multi_frame_generation_capable_model(model: &str) -> bool {
+    let lower = model.to_lowercase();
+    lower.contains("rtx 50") || lower.contains("rtx 60") || lower.contains("blackwell")
 }
 
 pub fn parse_cpu_list_string(content: &str) -> Vec<usize> {
@@ -1551,6 +1695,7 @@ impl ManagedFeatures {
                     e.key.as_str(),
                     "PROTON_DLSS_UPGRADE"
                         | "PROTON_ENABLE_NGX_UPDATER"
+                        | "PROTON_STREAMLINE_UPGRADE"
                         | "DXVK_NVAPI_SET_NGX_DEBUG_OPTIONS"
                         | "DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE"
                         | "DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION"
@@ -1558,11 +1703,26 @@ impl ManagedFeatures {
                         | "DXVK_NVAPI_DRS_NGX_DLSS_RR_OVERRIDE_RENDER_PRESET_SELECTION"
                         | "DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE"
                         | "DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION"
+                        | "DXVK_NVAPI_DRS_NGX_DLSSG_MULTI_FRAME_COUNT"
                 )
         });
 
         let dlss = if is_global || has_any_dlss_key {
-            let upgrade = match get("PROTON_DLSS_UPGRADE").as_deref() {
+            let proton_dlss = get("PROTON_DLSS_UPGRADE");
+            let ngx_updater = get("PROTON_ENABLE_NGX_UPDATER");
+            let upgrade = if proton_dlss.as_deref() == Some("1") {
+                Some(DlssUpgradeMode::ProtonUpgrade)
+            } else if ngx_updater.as_deref() == Some("1") {
+                Some(DlssUpgradeMode::NgxUpdater)
+            } else if !is_global
+                && (matches!(proton_dlss.as_deref(), Some("0") | Some("off"))
+                    || matches!(ngx_updater.as_deref(), Some("0") | Some("off")))
+            {
+                Some(DlssUpgradeMode::Off)
+            } else {
+                None
+            };
+            let streamline_upgrade = match get("PROTON_STREAMLINE_UPGRADE").as_deref() {
                 Some("1") => Some(true),
                 Some("0") | Some("off") if !is_global => Some(false),
                 _ => None,
@@ -1599,12 +1759,21 @@ impl ManagedFeatures {
                 "DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE",
                 "DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION",
             );
+            let multi_frame_generation = match get("DXVK_NVAPI_DRS_NGX_DLSSG_MULTI_FRAME_COUNT").as_deref() {
+                Some("0") | Some("off") if !is_global => Some(String::new()),
+                Some(v) if !v.trim().is_empty() && v != "0" && !v.eq_ignore_ascii_case("off") => {
+                    Some(v.trim().to_string())
+                }
+                _ => None,
+            };
             Some(DlssSettings {
                 upgrade,
+                streamline_upgrade,
                 indicator,
                 super_resolution,
                 ray_reconstruction,
                 frame_generation,
+                multi_frame_generation,
             })
         } else {
             None
@@ -1930,6 +2099,7 @@ impl ManagedFeatures {
                 | "PROTON_DLSS_UPGRADE"
                 | "PROTON_DLSS_INDICATOR"
                 | "PROTON_ENABLE_NGX_UPDATER"
+                | "PROTON_STREAMLINE_UPGRADE"
                 | "DXVK_NVAPI_SET_NGX_DEBUG_OPTIONS"
                 | "DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE"
                 | "DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION"
@@ -1937,6 +2107,7 @@ impl ManagedFeatures {
                 | "DXVK_NVAPI_DRS_NGX_DLSS_RR_OVERRIDE_RENDER_PRESET_SELECTION"
                 | "DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE"
                 | "DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION"
+                | "DXVK_NVAPI_DRS_NGX_DLSSG_MULTI_FRAME_COUNT"
         ) || upper.starts_with("NEUTRON_")
     }
 
@@ -1956,6 +2127,22 @@ impl ManagedFeatures {
                 "PROTON_DLSS_UPGRADE" => {
                     let dlss = self.dlss.get_or_insert_with(DlssSettings::default);
                     dlss.upgrade = match val {
+                        "1" => Some(DlssUpgradeMode::ProtonUpgrade),
+                        "0" | "off" => Some(DlssUpgradeMode::Off),
+                        _ => None,
+                    };
+                }
+                "PROTON_ENABLE_NGX_UPDATER" => {
+                    let dlss = self.dlss.get_or_insert_with(DlssSettings::default);
+                    dlss.upgrade = match val {
+                        "1" => Some(DlssUpgradeMode::NgxUpdater),
+                        "0" | "off" => Some(DlssUpgradeMode::Off),
+                        _ => None,
+                    };
+                }
+                "PROTON_STREAMLINE_UPGRADE" => {
+                    let dlss = self.dlss.get_or_insert_with(DlssSettings::default);
+                    dlss.streamline_upgrade = match val {
                         "1" => Some(true),
                         "0" | "off" => Some(false),
                         _ => None,
@@ -2004,6 +2191,16 @@ impl ManagedFeatures {
                         let dlss = self.dlss.get_or_insert_with(DlssSettings::default);
                         dlss.frame_generation = Some(String::new());
                     }
+                }
+                "DXVK_NVAPI_DRS_NGX_DLSSG_MULTI_FRAME_COUNT" => {
+                    let dlss = self.dlss.get_or_insert_with(DlssSettings::default);
+                    dlss.multi_frame_generation = if val == "0" || val.eq_ignore_ascii_case("off") {
+                        Some(String::new())
+                    } else if !val.is_empty() {
+                        Some(val.to_string())
+                    } else {
+                        None
+                    };
                 }
                 "MANGOHUD" => {
                     let extra = self.mangohud.extra_args().to_string();
@@ -2319,6 +2516,7 @@ impl ManagedFeatures {
             &[
                 "PROTON_DLSS_UPGRADE",
                 "PROTON_ENABLE_NGX_UPDATER",
+                "PROTON_STREAMLINE_UPGRADE",
                 "DXVK_NVAPI_SET_NGX_DEBUG_OPTIONS",
                 "DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE",
                 "DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION",
@@ -2326,12 +2524,19 @@ impl ManagedFeatures {
                 "DXVK_NVAPI_DRS_NGX_DLSS_RR_OVERRIDE_RENDER_PRESET_SELECTION",
                 "DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE",
                 "DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION",
+                "DXVK_NVAPI_DRS_NGX_DLSSG_MULTI_FRAME_COUNT",
             ],
         );
         if let Some(dlss) = &self.dlss {
             match dlss.upgrade {
-                Some(true) => upsert(entries, "PROTON_DLSS_UPGRADE", "1"),
-                Some(false) if !is_global => upsert(entries, "PROTON_DLSS_UPGRADE", "0"),
+                Some(DlssUpgradeMode::NgxUpdater) => upsert(entries, "PROTON_ENABLE_NGX_UPDATER", "1"),
+                Some(DlssUpgradeMode::ProtonUpgrade) => upsert(entries, "PROTON_DLSS_UPGRADE", "1"),
+                Some(DlssUpgradeMode::Off) if !is_global => upsert(entries, "PROTON_DLSS_UPGRADE", "0"),
+                _ => {}
+            }
+            match dlss.streamline_upgrade {
+                Some(true) => upsert(entries, "PROTON_STREAMLINE_UPGRADE", "1"),
+                Some(false) if !is_global => upsert(entries, "PROTON_STREAMLINE_UPGRADE", "0"),
                 _ => {}
             }
             match dlss.indicator {
@@ -2367,6 +2572,14 @@ impl ManagedFeatures {
                     } else if !is_global {
                         upsert(entries, override_key, "off");
                     }
+                }
+            }
+            if let Some(ref mfg) = dlss.multi_frame_generation {
+                if !mfg.is_empty() {
+                    upsert(entries, "DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE", "on");
+                    upsert(entries, "DXVK_NVAPI_DRS_NGX_DLSSG_MULTI_FRAME_COUNT", mfg);
+                } else if !is_global {
+                    upsert(entries, "DXVK_NVAPI_DRS_NGX_DLSSG_MULTI_FRAME_COUNT", "0");
                 }
             }
         }
@@ -2682,9 +2895,18 @@ impl GameConfig {
 
         // Section: Managed config: DLSS overrides
         let mut dlss_lines = Vec::new();
-        if let Some(v) = get_val(&["PROTON_DLSS_UPGRADE"]) {
+        if get_val(&["PROTON_DLSS_UPGRADE"]).as_deref() == Some("1") {
+            dlss_lines.push(format_env_line("PROTON_DLSS_UPGRADE", "1"));
+        } else if get_val(&["PROTON_ENABLE_NGX_UPDATER"]).as_deref() == Some("1") {
+            dlss_lines.push(format_env_line("PROTON_ENABLE_NGX_UPDATER", "1"));
+        } else if get_val(&["PROTON_DLSS_UPGRADE"]).as_deref() == Some("0")
+            || get_val(&["PROTON_ENABLE_NGX_UPDATER"]).as_deref() == Some("0")
+        {
+            dlss_lines.push(format_env_line("PROTON_DLSS_UPGRADE", "0"));
+        }
+        if let Some(v) = get_val(&["PROTON_STREAMLINE_UPGRADE"]) {
             if v == "1" || v == "0" {
-                dlss_lines.push(format_env_line("PROTON_DLSS_UPGRADE", &v));
+                dlss_lines.push(format_env_line("PROTON_STREAMLINE_UPGRADE", &v));
             }
         }
         if let Some(v) = get_val(&["DXVK_NVAPI_SET_NGX_DEBUG_OPTIONS"]) {
@@ -2692,6 +2914,10 @@ impl GameConfig {
                 dlss_lines.push(format_env_line("DXVK_NVAPI_SET_NGX_DEBUG_OPTIONS", &v));
             }
         }
+        let mfg_val = get_val(&["DXVK_NVAPI_DRS_NGX_DLSSG_MULTI_FRAME_COUNT"]);
+        let has_active_mfg = mfg_val
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty() && v != "0" && !v.eq_ignore_ascii_case("off"));
         for (override_key, preset_key) in [
             (
                 "DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE",
@@ -2706,15 +2932,23 @@ impl GameConfig {
                 "DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION",
             ),
         ] {
+            let is_fg = override_key == "DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE";
             if let Some(v) = get_val(&[preset_key]) {
                 if !v.trim().is_empty() {
                     dlss_lines.push(format_env_line(override_key, "on"));
                     dlss_lines.push(format_env_line(preset_key, &v));
                 }
+            } else if is_fg && has_active_mfg {
+                dlss_lines.push(format_env_line(override_key, "on"));
             } else if let Some(o) = get_val(&[override_key]) {
                 if o.eq_ignore_ascii_case("off") || o == "0" {
                     dlss_lines.push(format_env_line(override_key, "off"));
                 }
+            }
+        }
+        if let Some(v) = mfg_val {
+            if !v.trim().is_empty() {
+                dlss_lines.push(format_env_line("DXVK_NVAPI_DRS_NGX_DLSSG_MULTI_FRAME_COUNT", &v));
             }
         }
         if !dlss_lines.is_empty() {
@@ -3435,11 +3669,13 @@ DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION=render_preset_k
 
         let mf = ManagedFeatures::extract(&entries, false);
         let dlss = mf.dlss.expect("dlss should be Some");
-        assert_eq!(dlss.upgrade, Some(true));
+        assert_eq!(dlss.upgrade, Some(DlssUpgradeMode::ProtonUpgrade));
+        assert_eq!(dlss.streamline_upgrade, None);
         assert_eq!(dlss.indicator, Some(true));
         assert_eq!(dlss.super_resolution.as_deref(), Some("render_preset_k"));
         assert_eq!(dlss.ray_reconstruction.as_deref(), Some("render_preset_e"));
         assert_eq!(dlss.frame_generation, None);
+        assert_eq!(dlss.multi_frame_generation, None);
 
         let cfg = GameConfig {
             id: "3669870".to_string(),
@@ -3459,11 +3695,13 @@ DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION=render_preset_k
         // Explicit Off / Default game overrides roundtrip cleanly via apply_to_entries -> format -> extract.
         let mut game_mf = ManagedFeatures::extract(&[], false);
         game_mf.dlss = Some(DlssSettings {
-            upgrade: Some(false),
+            upgrade: Some(DlssUpgradeMode::Off),
+            streamline_upgrade: Some(true),
             indicator: Some(false),
             super_resolution: Some(String::new()),
             ray_reconstruction: None,
             frame_generation: Some("render_preset_latest".into()),
+            multi_frame_generation: Some("3".into()),
         });
         let mut game_entries = Vec::new();
         game_mf.apply_to_entries(&mut game_entries, false);
@@ -3476,11 +3714,13 @@ DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION=render_preset_k
         }
         .format_content();
         assert!(formatted_game.contains("PROTON_DLSS_UPGRADE=0"));
+        assert!(formatted_game.contains("PROTON_STREAMLINE_UPGRADE=1"));
         assert!(formatted_game.contains("DXVK_NVAPI_SET_NGX_DEBUG_OPTIONS=off"));
         assert!(formatted_game.contains("DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE=off"));
         assert!(
             formatted_game.contains("DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION=render_preset_latest")
         );
+        assert!(formatted_game.contains("DXVK_NVAPI_DRS_NGX_DLSSG_MULTI_FRAME_COUNT=3"));
 
         let temp_dir = std::env::temp_dir().join(format!("neutron_dlss_rt_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -3491,6 +3731,45 @@ DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION=render_preset_k
         let parsed_mf = ManagedFeatures::extract(&parsed_back.entries, false);
         assert_eq!(parsed_mf.dlss, game_mf.dlss);
         let _ = std::fs::remove_dir_all(&temp_dir);
+
+        // NGX Updater mode and mutual exclusion when both PROTON_ENABLE_NGX_UPDATER and PROTON_DLSS_UPGRADE exist.
+        let mut ngx_mf = ManagedFeatures::extract(&[], true);
+        ngx_mf.dlss = Some(DlssSettings {
+            upgrade: Some(DlssUpgradeMode::NgxUpdater),
+            streamline_upgrade: Some(true),
+            multi_frame_generation: Some("2".into()),
+            ..Default::default()
+        });
+        let mut ngx_entries = Vec::new();
+        ngx_mf.apply_to_entries(&mut ngx_entries, true);
+        assert!(
+            ngx_entries
+                .iter()
+                .any(|e| e.key == "PROTON_ENABLE_NGX_UPDATER" && e.value == "1")
+        );
+        assert!(!ngx_entries.iter().any(|e| e.key == "PROTON_DLSS_UPGRADE"));
+        let env_vars = compute_managed_envvars_with(&ngx_mf, None, GpuVendor::Nvidia, |_, _| Vec::new(), &[]);
+        assert!(
+            env_vars
+                .iter()
+                .any(|m| m.key == "PROTON_ENABLE_NGX_UPDATER" && m.value == "1")
+        );
+        assert!(!env_vars.iter().any(|m| m.key == "PROTON_DLSS_UPGRADE"));
+        assert!(
+            env_vars
+                .iter()
+                .any(|m| m.key == "PROTON_STREAMLINE_UPGRADE" && m.value == "1")
+        );
+        assert!(
+            env_vars
+                .iter()
+                .any(|m| m.key == "DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE" && m.value == "on")
+        );
+        assert!(
+            env_vars
+                .iter()
+                .any(|m| m.key == "DXVK_NVAPI_DRS_NGX_DLSSG_MULTI_FRAME_COUNT" && m.value == "2")
+        );
     }
 
     #[test]
@@ -3514,6 +3793,10 @@ DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION=render_preset_k
         assert!(is_frame_generation_capable_model("NVIDIA RTX 4000 Ada Generation"));
         assert!(!is_frame_generation_capable_model("NVIDIA GeForce RTX 3080"));
         assert!(!is_frame_generation_capable_model("NVIDIA GeForce RTX 2080"));
+
+        assert!(is_multi_frame_generation_capable_model("NVIDIA GeForce RTX 5090"));
+        assert!(is_multi_frame_generation_capable_model("NVIDIA Blackwell"));
+        assert!(!is_multi_frame_generation_capable_model("NVIDIA GeForce RTX 4090"));
     }
 
     #[test]
@@ -3742,22 +4025,26 @@ ENABLED_VAR=1
         global_mf.reserve_vram = FeatureState::Enabled("2048".into());
         global_mf.shader_cache_size = FeatureState::Enabled("10240".into());
         global_mf.dlss = Some(DlssSettings {
-            upgrade: Some(true),
+            upgrade: Some(DlssUpgradeMode::NgxUpdater),
+            streamline_upgrade: None,
             indicator: None,
             super_resolution: Some("render_preset_k".into()),
             ray_reconstruction: None,
             frame_generation: None,
+            multi_frame_generation: None,
         });
 
         let mut game_mf = ManagedFeatures::extract(&[], false);
         game_mf.shader_cache_size = FeatureState::Enabled("4096".into());
         // Game turns off DLSS upgrade (suppressing global), inherits SR (None -> preset K), and sets FG.
         game_mf.dlss = Some(DlssSettings {
-            upgrade: Some(false),
+            upgrade: Some(DlssUpgradeMode::Off),
+            streamline_upgrade: None,
             indicator: None,
             super_resolution: None,
             ray_reconstruction: None,
             frame_generation: Some("render_preset_latest".into()),
+            multi_frame_generation: None,
         });
 
         let managed_vars = compute_managed_envvars_with(
@@ -3805,6 +4092,7 @@ ENABLED_VAR=1
             from_game_override: true,
         }));
         assert!(!managed_vars.iter().any(|m| m.key == "PROTON_DLSS_UPGRADE"));
+        assert!(!managed_vars.iter().any(|m| m.key == "PROTON_ENABLE_NGX_UPDATER"));
         assert!(managed_vars.contains(&ManagedEnvVar {
             key: "DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION".into(),
             value: "render_preset_k".into(),
