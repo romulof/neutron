@@ -56,12 +56,13 @@ pub fn is_config_dirty(mgr: &ManagerWindow, idx: usize) -> bool {
         let has_legacy_wrapper_keys = !disk.is_empty()
             && !disk
                 .iter()
-                .any(|e| !e.is_custom && e.enabled && e.key == "NEUTRON_WRAPPER_ORDER")
+                .any(|e| !e.is_custom && e.enabled && e.key.eq_ignore_ascii_case("NEUTRON_WRAPPERS"))
             && disk.iter().any(|e| {
                 !e.is_custom
                     && matches!(
-                        e.key.as_str(),
-                        "NEUTRON_USE_GAMEMODE"
+                        e.key.to_ascii_uppercase().as_str(),
+                        "NEUTRON_WRAPPER_ORDER"
+                            | "NEUTRON_USE_GAMEMODE"
                             | "NEUTRON_GAMEMODE"
                             | "GAMEMODERUN"
                             | "NEUTRON_USE_GAMESCOPE"
@@ -254,6 +255,8 @@ mod tests {
 
         // 1. User checks GameMode override (switch stays enabled).
         mf.gamemode = FeatureState::Enabled(String::new());
+        mf.added_wrappers.push(crate::config::WrapperToken::GameMode);
+        mf.wrapper_order.push(crate::config::WrapperToken::GameMode);
         let effective_before_save = merge_managed_entries(&custom, &mf, false);
         assert!(!are_entries_equal(&effective_before_save, &disk));
 
@@ -291,7 +294,7 @@ mod tests {
         assert!(
             with_custom_override
                 .iter()
-                .any(|e| !e.is_custom && e.key == "NEUTRON_WRAPPER_ORDER" && e.value == "gamemode")
+                .any(|e| !e.is_custom && e.key == "NEUTRON_WRAPPERS" && e.value == "gamemode")
         );
     }
 

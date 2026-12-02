@@ -896,7 +896,6 @@ fn apply_single_wrapper_step<C, T, G>(
     has_cmd: &C,
     physical_cores: &T,
     default_gamescope_args: &G,
-    custom_source: Option<&ManagedFeatures>,
 ) where
     C: Fn(&str) -> bool,
     T: Fn() -> String,
@@ -931,35 +930,50 @@ fn apply_single_wrapper_step<C, T, G>(
         WrapperToken::GameScope => {
             if let Some(FeatureState::Enabled(custom_args)) = resolve_feature(global_mf, game_mf, |m| &m.gamescope) {
                 if has_cmd("gamescope") {
-                    let mut gs_cmd = vec!["gamescope".to_string()];
-                    let args_to_use = if custom_args.trim().is_empty() {
-                        default_gamescope_args()
+                    if custom_args.contains("%command%") {
+                        apply_custom_wrapper(full_cmd, custom_args.trim());
                     } else {
-                        custom_args.clone()
-                    };
-                    gs_cmd.extend(split_args(&args_to_use));
-                    gs_cmd.push("--".to_string());
-                    gs_cmd.append(full_cmd);
-                    *full_cmd = gs_cmd;
+                        let mut gs_cmd = vec!["gamescope".to_string()];
+                        let args_to_use = if custom_args.trim().is_empty() {
+                            default_gamescope_args()
+                        } else {
+                            custom_args.clone()
+                        };
+                        gs_cmd.extend(split_args(&args_to_use));
+                        gs_cmd.push("--".to_string());
+                        gs_cmd.append(full_cmd);
+                        *full_cmd = gs_cmd;
+                    }
                 }
             }
         }
         WrapperToken::GameMode => {
-            if matches!(
-                resolve_feature(global_mf, game_mf, |m| &m.gamemode),
-                Some(FeatureState::Enabled(_))
-            ) && has_cmd("gamemoderun")
-            {
-                full_cmd.insert(0, "gamemoderun".to_string());
+            if let Some(FeatureState::Enabled(args)) = resolve_feature(global_mf, game_mf, |m| &m.gamemode) {
+                if has_cmd("gamemoderun") {
+                    let trimmed = args.trim();
+                    if trimmed.contains("%command%") {
+                        apply_custom_wrapper(full_cmd, trimmed);
+                    } else if !trimmed.is_empty() {
+                        let mut gm_cmd = vec!["gamemoderun".to_string()];
+                        gm_cmd.extend(split_args(trimmed));
+                        gm_cmd.append(full_cmd);
+                        *full_cmd = gm_cmd;
+                    } else {
+                        full_cmd.insert(0, "gamemoderun".to_string());
+                    }
+                }
             }
         }
-        WrapperToken::Custom(idx) => {
-            if let Some(mf) = custom_source {
-                if let Some(template) = mf.custom_wrappers.get(*idx) {
-                    let trimmed = template.trim();
-                    if !trimmed.is_empty() {
-                        apply_custom_wrapper(full_cmd, trimmed);
-                    }
+        WrapperToken::Custom(name) => {
+            let cw = game_mf
+                .and_then(|g| g.custom_wrappers.iter().find(|w| w.name.eq_ignore_ascii_case(name)))
+                .or_else(|| {
+                    global_mf.and_then(|g| g.custom_wrappers.iter().find(|w| w.name.eq_ignore_ascii_case(name)))
+                });
+            if let Some(cw) = cw {
+                let trimmed = cw.template.trim();
+                if !trimmed.is_empty() {
+                    apply_custom_wrapper(full_cmd, trimmed);
                 }
             }
         }
@@ -984,34 +998,8 @@ fn apply_wrappers_with<C, T, G>(
         global_mf.is_some_and(|m| !m.wrapper_order.is_empty()) || game_mf.is_some_and(|m| !m.wrapper_order.is_empty());
 
     if has_custom_order {
-        let mut steps: Vec<(WrapperToken, Option<&ManagedFeatures>)> = Vec::new();
-        let disabled_custom: Vec<&str> = game_mf
-            .map(|g| g.disabled_custom_wrappers.iter().map(|s| s.trim()).collect())
-            .unwrap_or_default();
-
-        if let Some(gm) = global_mf {
-            for tok in gm.normalized_wrapper_order() {
-                if let WrapperToken::Custom(i) = tok {
-                    if let Some(t) = gm.custom_wrappers.get(i) {
-                        let tr = t.trim();
-                        if !tr.is_empty() && !disabled_custom.contains(&tr) {
-                            steps.push((WrapperToken::Custom(i), Some(gm)));
-                        }
-                    }
-                } else if !game_mf.is_some_and(|g| g.is_token_active(&tok)) {
-                    steps.push((tok, None));
-                }
-            }
-        }
-
-        if let Some(gm) = game_mf {
-            for tok in gm.normalized_wrapper_order() {
-                let src = matches!(tok, WrapperToken::Custom(_)).then_some(gm);
-                steps.push((tok, src));
-            }
-        }
-
-        for (tok, src) in steps.iter().rev() {
+        let steps = crate::config::resolve_effective_wrapper_order(global_mf, game_mf);
+        for tok in steps.iter().rev() {
             apply_single_wrapper_step(
                 full_cmd,
                 tok,
@@ -1020,7 +1008,6 @@ fn apply_wrappers_with<C, T, G>(
                 &has_cmd,
                 &physical_cores,
                 &default_gamescope_args,
-                *src,
             );
         }
         return;
@@ -1035,7 +1022,6 @@ fn apply_wrappers_with<C, T, G>(
         &has_cmd,
         &physical_cores,
         &default_gamescope_args,
-        None,
     );
 
     let custom_wrappers = crate::config::compute_effective_custom_wrappers(global_mf, game_mf);
@@ -1056,7 +1042,6 @@ fn apply_wrappers_with<C, T, G>(
             &has_cmd,
             &physical_cores,
             &default_gamescope_args,
-            None,
         );
     }
 }
@@ -1752,16 +1737,27 @@ mod tests {
 
     #[test]
     fn test_apply_custom_wrappers_with_command_placeholder() {
+        use crate::config::CustomWrapper;
+
         let mut global_mf = ManagedFeatures::extract(&[], true);
         global_mf.gamemode = FeatureState::Disabled;
         global_mf.custom_wrappers = vec![
-            "prime-run %command%".to_string(),
-            "obs-gamecapture %command%".to_string(),
+            CustomWrapper {
+                name: "prime_run".into(),
+                template: "prime-run %command%".into(),
+            },
+            CustomWrapper {
+                name: "obs".into(),
+                template: "obs-gamecapture %command%".into(),
+            },
         ];
 
         let mut game_mf = ManagedFeatures::extract(&[], false);
-        game_mf.disabled_custom_wrappers = vec!["prime-run %command%".to_string()];
-        game_mf.custom_wrappers = vec!["FOO=1 my-wrap --flag %command% -dx12".to_string()];
+        game_mf.disabled_custom_wrappers = vec!["prime_run".to_string()];
+        game_mf.custom_wrappers = vec![CustomWrapper {
+            name: "my_wrap".into(),
+            template: "FOO=1 my-wrap --flag %command% -dx12".into(),
+        }];
 
         let mut cmd = vec!["proton".to_string(), "run".to_string(), "game.exe".to_string()];
         apply_wrappers_with(
@@ -1790,24 +1786,29 @@ mod tests {
 
     #[test]
     fn test_apply_wrappers_with_custom_wrapper_order() {
+        use crate::config::{CustomWrapper, WrapperToken};
+
         let mut global_mf = ManagedFeatures::extract(&[], true);
         global_mf.gamemode = FeatureState::Enabled(String::new());
         global_mf.mangohud = FeatureState::Enabled(String::new());
-        global_mf.custom_wrappers = vec!["prime-run %command%".to_string()];
+        global_mf.custom_wrappers = vec![CustomWrapper {
+            name: "prime_run".into(),
+            template: "prime-run %command%".into(),
+        }];
         // Put custom wrapper outermost, then mangohud, then gamemode innermost.
         global_mf.wrapper_order = vec![
-            crate::config::WrapperToken::Custom(0),
-            crate::config::WrapperToken::MangoHud,
-            crate::config::WrapperToken::GameMode,
+            WrapperToken::Custom("prime_run".into()),
+            WrapperToken::MangoHud,
+            WrapperToken::GameMode,
         ];
 
         let mut game_mf = ManagedFeatures::extract(&[], false);
         game_mf.gamescope = FeatureState::Enabled("-f".into());
-        game_mf.custom_wrappers = vec!["strace -f %command%".to_string()];
-        game_mf.wrapper_order = vec![
-            crate::config::WrapperToken::Custom(0),
-            crate::config::WrapperToken::GameScope,
-        ];
+        game_mf.custom_wrappers = vec![CustomWrapper {
+            name: "strace".into(),
+            template: "strace -f %command%".into(),
+        }];
+        game_mf.wrapper_order = vec![WrapperToken::Custom("strace".into()), WrapperToken::GameScope];
 
         let mut cmd = vec!["game.exe".to_string()];
         apply_wrappers_with(
@@ -1836,22 +1837,32 @@ mod tests {
 
     #[test]
     fn test_apply_wrappers_with_overridden_inherited_wrapper_order() {
-        let mut global_mf = ManagedFeatures::extract(&[], true);
-        global_mf.mangohud = FeatureState::Enabled("fps".into());
-        global_mf.gamemode = FeatureState::Enabled(String::new());
-        global_mf.wrapper_order = vec![
-            crate::config::WrapperToken::MangoHud,
-            crate::config::WrapperToken::GameMode,
-        ];
+        use crate::config::{EnvEntry, ManagedFeatures};
 
-        // Game disables inherited MangoHud and adds its own MangoHud after Custom(0).
-        let mut game_mf = ManagedFeatures::extract(&[], false);
-        game_mf.mangohud = FeatureState::Enabled("cpu_temp".into());
-        game_mf.custom_wrappers = vec!["strace -f %command%".to_string()];
-        game_mf.wrapper_order = vec![
-            crate::config::WrapperToken::Custom(0),
-            crate::config::WrapperToken::MangoHud,
+        let mut global_mf = ManagedFeatures::extract(&[], true);
+        global_mf.gamemode = FeatureState::Disabled;
+        global_mf.add_custom_wrapper("a", "a %command%");
+        global_mf.add_custom_wrapper("b", "b %command%");
+        global_mf.add_custom_wrapper("c", "c %command%");
+
+        // global: "a,b,c", game: "-a,+b,d" => effective order: "c,b,d"
+        let game_entries = vec![
+            EnvEntry {
+                enabled: true,
+                key: "NEUTRON_WRAPPERS".into(),
+                value: "-a,+b,d".into(),
+                comment_above: None,
+                is_custom: false,
+            },
+            EnvEntry {
+                enabled: true,
+                key: "NEUTRON_WRAPPER_D".into(),
+                value: "d %command%".into(),
+                comment_above: None,
+                is_custom: false,
+            },
         ];
+        let game_mf = ManagedFeatures::extract(&game_entries, false);
 
         let mut cmd = vec!["game.exe".to_string()];
         apply_wrappers_with(
@@ -1862,6 +1873,6 @@ mod tests {
             || "0-3".to_string(),
             || "-f".to_string(),
         );
-        assert_eq!(cmd, vec!["gamemoderun", "strace", "-f", "mangohud", "game.exe"]);
+        assert_eq!(cmd, vec!["c", "b", "d", "game.exe"]);
     }
 }

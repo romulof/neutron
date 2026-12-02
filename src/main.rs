@@ -33,6 +33,9 @@ fn setup_css() {
         entry.disabled-entry {
             opacity: 0.55;
         }
+        row.disabled-wrapper-row > box.header > box.title {
+            opacity: 0.55;
+        }
         .dirty-dot {
             color: @accent_color;
             font-size: 14px;

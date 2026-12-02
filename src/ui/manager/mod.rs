@@ -80,8 +80,8 @@ impl ManagerWindow {
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("Neutron")
-            .default_width(880)
-            .default_height(660)
+            .default_width(1024)
+            .default_height(768)
             .build();
 
         let split_view = adw::NavigationSplitView::new();

@@ -356,6 +356,18 @@ fn wire_key_warning(entry: &gtk4::Entry, readonly_data_state: Rc<RefCell<Vec<Rea
     update_warning
 }
 
+fn wire_ellipsized_tooltip(label: &gtk4::Label, full_text: String) {
+    label.set_has_tooltip(true);
+    label.connect_query_tooltip(move |lbl, _x, _y, _keyboard_mode, tooltip| {
+        if lbl.layout().is_ellipsized() {
+            tooltip.set_text(Some(&full_text));
+            true
+        } else {
+            false
+        }
+    });
+}
+
 fn build_readonly_row_widgets(row: ReadonlyEnvRow) -> ReadonlyRowWidgets {
     let key_box = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Horizontal)
@@ -373,9 +385,10 @@ fn build_readonly_row_widgets(row: ReadonlyEnvRow) -> ReadonlyRowWidgets {
         .use_markup(true)
         .css_classes(["monospace"])
         .build();
+    wire_ellipsized_tooltip(&key_label, row.key.clone());
 
     let info_icon = gtk4::Image::builder()
-        .icon_name("dialog-information-symbolic")
+        .icon_name("help-about-symbolic")
         .pixel_size(14)
         .valign(gtk4::Align::Center)
         .halign(gtk4::Align::End)
@@ -416,6 +429,7 @@ fn build_readonly_row_widgets(row: ReadonlyEnvRow) -> ReadonlyRowWidgets {
         .use_markup(true)
         .css_classes(["monospace"])
         .build();
+    wire_ellipsized_tooltip(&val_label, row.value.clone());
     val_box.append(&val_label);
 
     let key_motion = gtk4::EventControllerMotion::new();
@@ -597,11 +611,10 @@ fn build_custom_table(mgr: &ManagerWindow, idx: usize) -> gtk4::Box {
         .css_classes(["heading", "dim-label", "table-header"])
         .build();
 
-    grid.attach(&key_hdr, 0, 0, 1, 1);
-    grid.attach(&val_hdr, 1, 0, 1, 1);
+    attach_env_grid_row(&grid, &key_hdr, &val_hdr, 0);
 
     let h_sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
-    grid.attach(&h_sep, 0, 1, 2, 1);
+    grid.attach(&h_sep, 0, 1, 5, 1);
 
     // 1. Initial ordered read-only rows (global wrappers/managed/table, then game wrappers/managed)
     {
@@ -609,8 +622,7 @@ fn build_custom_table(mgr: &ManagerWindow, idx: usize) -> gtk4::Box {
         let mut r_rows = readonly_rows.borrow_mut();
         for (i, row_data) in r_data.iter().enumerate() {
             let row_w = build_readonly_row_widgets(row_data.clone());
-            grid.attach(&row_w.key_box, 0, (2 + i) as i32, 1, 1);
-            grid.attach(&row_w.val_box, 1, (2 + i) as i32, 1, 1);
+            attach_env_grid_row(&grid, &row_w.key_box, &row_w.val_box, (2 + i) as i32);
             r_rows.push(row_w);
         }
     }
@@ -641,6 +653,7 @@ fn build_custom_table(mgr: &ManagerWindow, idx: usize) -> gtk4::Box {
         let key_entry = gtk4::Entry::builder()
             .text(&display_key)
             .placeholder_text("KEY")
+            .width_chars(1)
             .hexpand(true)
             .css_classes(["monospace", "env-key-entry"])
             .valign(gtk4::Align::Center)
@@ -652,6 +665,7 @@ fn build_custom_table(mgr: &ManagerWindow, idx: usize) -> gtk4::Box {
         let val_entry = gtk4::Entry::builder()
             .text(&value_val)
             .placeholder_text("VALUE")
+            .width_chars(1)
             .hexpand(true)
             .css_classes(["monospace", "env-val-entry"])
             .valign(gtk4::Align::Center)
@@ -713,8 +727,7 @@ fn build_custom_table(mgr: &ManagerWindow, idx: usize) -> gtk4::Box {
             });
         }
 
-        grid.attach(&key_entry, 0, row_num, 1, 1);
-        grid.attach(&val_overlay, 1, row_num, 1, 1);
+        attach_env_grid_row(&grid, &key_entry, &val_overlay, row_num);
         custom_row_widgets
             .borrow_mut()
             .push((key_entry.upcast(), val_overlay.upcast()));
@@ -773,8 +786,7 @@ fn build_custom_table(mgr: &ManagerWindow, idx: usize) -> gtk4::Box {
                     let mut r_rows = readonly_rows.borrow_mut();
                     for (i, row_data) in new_readonly.iter().enumerate() {
                         let rw = build_readonly_row_widgets(row_data.clone());
-                        grid.attach(&rw.key_box, 0, (2 + i) as i32, 1, 1);
-                        grid.attach(&rw.val_box, 1, (2 + i) as i32, 1, 1);
+                        attach_env_grid_row(&grid, &rw.key_box, &rw.val_box, (2 + i) as i32);
                         r_rows.push(rw);
                     }
                 }
@@ -783,8 +795,7 @@ fn build_custom_table(mgr: &ManagerWindow, idx: usize) -> gtk4::Box {
                     let c_widgets = custom_row_widgets.borrow();
                     for (i, (w0, w1)) in c_widgets.iter().enumerate() {
                         let r = (2 + new_len + i) as i32;
-                        grid.attach(w0, 0, r, 1, 1);
-                        grid.attach(w1, 1, r, 1, 1);
+                        attach_env_grid_row(&grid, w0, w1, r);
                     }
                 }
 
@@ -953,6 +964,17 @@ fn wire_row_controls_visibility(
     update_controls();
 }
 
+fn attach_env_grid_row(
+    grid: &gtk4::Grid,
+    key_widget: &impl IsA<gtk4::Widget>,
+    val_widget: &impl IsA<gtk4::Widget>,
+    row: i32,
+) {
+    // Homogeneous 5-column grid: 3/5 width for keys, 2/5 width for values.
+    grid.attach(key_widget, 0, row, 3, 1);
+    grid.attach(val_widget, 3, row, 2, 1);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attach_empty_row(
     grid: &gtk4::Grid,
@@ -967,6 +989,7 @@ fn attach_empty_row(
 ) {
     let empty_key = gtk4::Entry::builder()
         .placeholder_text("NEW_VARIABLE")
+        .width_chars(1)
         .hexpand(true)
         .css_classes(["monospace", "env-key-entry"])
         .valign(gtk4::Align::Center)
@@ -977,6 +1000,7 @@ fn attach_empty_row(
 
     let empty_val = gtk4::Entry::builder()
         .placeholder_text("VALUE")
+        .width_chars(1)
         .hexpand(true)
         .css_classes(["monospace", "env-val-entry"])
         .valign(gtk4::Align::Center)
@@ -985,8 +1009,7 @@ fn attach_empty_row(
     let empty_delete_btn = build_delete_button();
     let empty_val_overlay = wrap_val_entry_with_delete(&empty_val, &empty_delete_btn);
 
-    grid.attach(&empty_key, 0, row_num, 1, 1);
-    grid.attach(&empty_val_overlay, 1, row_num, 1, 1);
+    attach_env_grid_row(&grid, &empty_key, &empty_val_overlay, row_num);
     custom_row_widgets
         .borrow_mut()
         .push((empty_key.clone().upcast(), empty_val_overlay.clone().upcast()));

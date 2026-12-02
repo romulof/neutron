@@ -1,9 +1,10 @@
 use super::ManagerWindow;
-use crate::config::{FeatureState, ManagedFeatures, WrapperToken};
+use crate::config::{
+    CustomWrapper, FeatureState, ManagedFeatures, WrapperToken, is_reserved_wrapper_name, sanitize_wrapper_name,
+};
 use adw::prelude::*;
-use gtk4::glib;
 use libadwaita as adw;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 pub fn build_managed_groups(mgr: &ManagerWindow, idx: usize) -> Vec<adw::PreferencesGroup> {
@@ -83,6 +84,36 @@ fn resolve_displayed_proton_version<'a>(
     }
 }
 
+fn build_proton_dropdown_items(
+    available_versions: &[String],
+    managed: &ManagedFeatures,
+    global_managed: Option<&ManagedFeatures>,
+    is_global: bool,
+) -> (Vec<String>, u32) {
+    if is_global {
+        let current_ver = resolve_displayed_proton_version(managed, global_managed, true);
+        let idx = available_versions.iter().position(|v| v == current_ver).unwrap_or(0);
+        return (available_versions.to_vec(), idx as u32);
+    }
+
+    let global_ver = global_managed
+        .and_then(|gm| gm.proton_version.as_deref())
+        .unwrap_or("proton-cachyos-slr");
+    let mut items = Vec::with_capacity(1 + available_versions.len());
+    items.push(format!("Global ({})", global_ver));
+    items.extend(available_versions.iter().cloned());
+
+    let selected = match managed.proton_version.as_deref() {
+        Some(ver) => available_versions
+            .iter()
+            .position(|v| v == ver)
+            .map(|i| i + 1)
+            .unwrap_or(0),
+        None => 0,
+    };
+    (items, selected as u32)
+}
+
 fn build_proton_row(
     mgr: &ManagerWindow,
     managed: &ManagedFeatures,
@@ -104,11 +135,9 @@ fn build_proton_row(
         }
     }
 
-    let is_overridden = !is_global && managed.proton_version.is_some();
-    let current_ver = resolve_displayed_proton_version(managed, global_managed, is_global);
-
-    let selected_ver_idx = available_versions.iter().position(|v| v == current_ver).unwrap_or(0);
-    let string_list = gtk4::StringList::new(&available_versions.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+    let (dropdown_items, selected_ver_idx) =
+        build_proton_dropdown_items(&available_versions, managed, global_managed, is_global);
+    let string_list = gtk4::StringList::new(&dropdown_items.iter().map(|s| s.as_str()).collect::<Vec<_>>());
 
     let row = adw::ActionRow::builder()
         .title("Proton version")
@@ -121,59 +150,9 @@ fn build_proton_row(
 
     let dropdown = gtk4::DropDown::builder()
         .model(&string_list)
-        .selected(selected_ver_idx as u32)
+        .selected(selected_ver_idx)
         .valign(gtk4::Align::Center)
-        .sensitive(is_global || is_overridden)
         .build();
-
-    if !is_global {
-        let override_check = gtk4::CheckButton::builder()
-            .active(is_overridden)
-            .valign(gtk4::Align::Center)
-            .tooltip_text("Override global configuration")
-            .build();
-
-        let row_clone = row.clone();
-        let dropdown_clone = dropdown.clone();
-        let mgr_check = mgr.clone();
-        let versions = available_versions.clone();
-        let g_ver_str = global_managed
-            .as_ref()
-            .and_then(|gm| gm.proton_version.clone())
-            .unwrap_or_else(|| "proton-cachyos-slr".to_string());
-        let g_ver_idx = versions.iter().position(|v| v == &g_ver_str).unwrap_or(0);
-        let disk_pv = disk_managed.proton_version.clone();
-
-        override_check.connect_toggled(move |btn| {
-            let is_active = btn.is_active();
-            dropdown_clone.set_sensitive(is_active);
-            if is_active {
-                let sel = dropdown_clone.selected() as usize;
-                let ver = versions.get(sel).cloned().unwrap_or_else(|| g_ver_str.clone());
-                if let Some(mf) = mgr_check.current_managed.borrow_mut().as_mut() {
-                    mf.proton_version = Some(ver);
-                }
-            } else {
-                dropdown_clone.set_selected(g_ver_idx as u32);
-                if let Some(mf) = mgr_check.current_managed.borrow_mut().as_mut() {
-                    mf.proton_version = None;
-                }
-            }
-            let cur_pv = mgr_check
-                .current_managed
-                .borrow()
-                .as_ref()
-                .and_then(|mf| mf.proton_version.clone());
-            if cur_pv != disk_pv {
-                row_clone.add_css_class("modified-row");
-            } else {
-                row_clone.remove_css_class("modified-row");
-            }
-            mgr_check.update_dirty_state();
-        });
-
-        row.add_prefix(&override_check);
-    }
 
     row.add_suffix(&dropdown);
 
@@ -183,14 +162,16 @@ fn build_proton_row(
         let row_clone = row.clone();
         let disk_pv = disk_managed.proton_version.clone();
         dropdown.connect_selected_notify(move |combo| {
-            if !combo.is_sensitive() {
-                return;
-            }
             let sel = combo.selected() as usize;
-            if let Some(ver) = versions.get(sel) {
-                if let Some(mf) = mgr_combo.current_managed.borrow_mut().as_mut() {
-                    mf.proton_version = Some(ver.clone());
-                }
+            let new_pv = if is_global {
+                versions.get(sel).cloned()
+            } else if sel == 0 {
+                None
+            } else {
+                versions.get(sel - 1).cloned()
+            };
+            if let Some(mf) = mgr_combo.current_managed.borrow_mut().as_mut() {
+                mf.proton_version = new_pv;
             }
             let cur_pv = mgr_combo
                 .current_managed
@@ -329,6 +310,62 @@ impl BuiltinWrapper {
             BuiltinWrapper::DisableSmt => None,
         }
     }
+
+    fn command_note(self, extra_args: &str) -> String {
+        let trimmed = extra_args.trim();
+        match self {
+            BuiltinWrapper::GameMode => {
+                if trimmed.contains("%command%") {
+                    trimmed.to_string()
+                } else if !trimmed.is_empty() {
+                    format!("gamemoderun {} %command%", trimmed)
+                } else {
+                    "gamemoderun %command%".to_string()
+                }
+            }
+            BuiltinWrapper::MangoHud => {
+                if trimmed.is_empty() {
+                    "mangohud %command%".to_string()
+                } else if trimmed.contains(' ') {
+                    format!("MANGOHUD_CONFIG=\"{}\" mangohud %command%", trimmed)
+                } else {
+                    format!("MANGOHUD_CONFIG={} mangohud %command%", trimmed)
+                }
+            }
+            BuiltinWrapper::GameScope => {
+                if trimmed.contains("%command%") {
+                    trimmed.to_string()
+                } else {
+                    let args = if trimmed.is_empty() {
+                        crate::config::compute_default_gamescope_args()
+                    } else {
+                        trimmed.to_string()
+                    };
+                    format!("gamescope {} -- %command%", args)
+                }
+            }
+            BuiltinWrapper::DisableSmt => {
+                let cores = crate::config::get_physical_cpu_cores_arg();
+                if cores.is_empty() {
+                    "taskset %command%".to_string()
+                } else {
+                    format!("taskset -c {} %command%", cores)
+                }
+            }
+        }
+    }
+
+    fn subtitle_note(self, extra_args: &str) -> String {
+        let (is_avail, avail_sub, unavail_reason) = self.availability();
+        let cmd = self.command_note(extra_args);
+        if is_avail {
+            cmd
+        } else if matches!(self, BuiltinWrapper::DisableSmt) && unavail_reason != "not installed" {
+            avail_sub.unwrap_or(cmd)
+        } else {
+            format!("{} (not installed)", cmd)
+        }
+    }
 }
 
 fn remaining_builtin_wrappers(
@@ -340,11 +377,9 @@ fn remaining_builtin_wrappers(
         .iter()
         .copied()
         .filter(|w| {
-            let inherited_active = !is_global
-                && global_managed.is_some_and(|gm| w.get_state(gm).is_enabled())
-                && matches!(w.get_state(managed), FeatureState::Inherit);
+            let in_global = !is_global && global_managed.is_some_and(|gm| w.get_state(gm).is_enabled());
             let game_active = w.get_state(managed).is_enabled();
-            !inherited_active && !game_active
+            !in_global && !game_active
         })
         .collect()
 }
@@ -358,10 +393,21 @@ fn build_remove_wrapper_button() -> gtk4::Button {
         .build()
 }
 
+fn build_disabled_drag_handle() -> gtk4::Image {
+    gtk4::Image::builder()
+        .icon_name("list-drag-handle-symbolic")
+        .css_classes(["drag-handle"])
+        .valign(gtk4::Align::Center)
+        .sensitive(false)
+        .build()
+}
+
 fn build_drag_handle_and_wire_dnd(
     row: &gtk4::Widget,
     token: WrapperToken,
     mgr: ManagerWindow,
+    global_managed: Option<ManagedFeatures>,
+    is_global: bool,
     on_rebuild: RebuildWrappersFn,
 ) -> gtk4::Image {
     let handle = gtk4::Image::builder()
@@ -415,9 +461,21 @@ fn build_drag_handle_and_wire_dnd(
                 return false;
             }
             if let Some(mf) = mgr.current_managed.borrow_mut().as_mut() {
-                mf.move_wrapper(&src_tok, &target_tok);
+                if is_global {
+                    mf.move_wrapper(&src_tok, &target_tok);
+                } else {
+                    let mut desired = crate::config::resolve_effective_wrapper_order(global_managed.as_ref(), Some(mf));
+                    if let (Some(from_idx), Some(to_idx)) = (
+                        desired.iter().position(|t| t == &src_tok),
+                        desired.iter().position(|t| t == &target_tok),
+                    ) {
+                        let item = desired.remove(from_idx);
+                        desired.insert(to_idx, item);
+                        mf.apply_reordered_game_wrappers(global_managed.as_ref(), &desired);
+                    }
+                }
             }
-            on_rebuild(None);
+            on_rebuild();
             mgr.update_dirty_state();
             true
         });
@@ -433,7 +491,8 @@ fn build_config_gear_button(
     inject_defaults: Option<&str>,
     initial_text: &str,
     sensitive: bool,
-) -> (gtk4::Button, gtk4::Entry) {
+    has_reset_global: bool,
+) -> (gtk4::Button, gtk4::Entry, Option<gtk4::Button>) {
     let vbox = gtk4::Box::builder()
         .orientation(gtk4::Orientation::Vertical)
         .spacing(6)
@@ -464,6 +523,20 @@ fn build_config_gear_button(
         .hexpand(true)
         .css_classes(["monospace"])
         .build();
+
+    let reset_btn = if has_reset_global {
+        let btn = gtk4::Button::builder()
+            .label("Reset to global")
+            .tooltip_text("Restore inherited global configuration")
+            .valign(gtk4::Align::Center)
+            .halign(gtk4::Align::End)
+            .css_classes(["flat", "caption"])
+            .build();
+        header_box.append(&btn);
+        Some(btn)
+    } else {
+        None
+    };
 
     if let Some(def_args) = inject_defaults {
         let def_str = def_args.to_string();
@@ -519,38 +592,49 @@ fn build_config_gear_button(
         });
     }
 
-    (gear_btn, entry)
+    (gear_btn, entry, reset_btn)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_removable_builtin_wrapper_row(
     wrapper: BuiltinWrapper,
     initial_state: &FeatureState,
     disk_state: &FeatureState,
-    removed_state: FeatureState,
+    position_modified: bool,
     mgr: ManagerWindow,
+    global_managed: Option<ManagedFeatures>,
+    is_global: bool,
     on_rebuild: RebuildWrappersFn,
 ) -> gtk4::Widget {
-    let (is_available, subtitle, _) = wrapper.availability();
-    let row = adw::ActionRow::builder().title(wrapper.title()).build();
+    let (is_available, _, _) = wrapper.availability();
+    let row = adw::ActionRow::builder()
+        .title(wrapper.title())
+        .subtitle(wrapper.subtitle_note(initial_state.extra_args()))
+        .use_markup(false)
+        .build();
 
-    if initial_state != disk_state {
+    if initial_state != disk_state || position_modified {
         row.add_css_class("modified-row");
     }
-    if let Some(ref sub) = subtitle {
-        row.set_subtitle(sub);
-    }
 
-    let drag_handle =
-        build_drag_handle_and_wire_dnd(row.upcast_ref(), wrapper.to_token(), mgr.clone(), on_rebuild.clone());
+    let drag_handle = build_drag_handle_and_wire_dnd(
+        row.upcast_ref(),
+        wrapper.to_token(),
+        mgr.clone(),
+        global_managed,
+        is_global,
+        on_rebuild.clone(),
+    );
     row.add_prefix(&drag_handle);
 
     if let Some((extra_title, extra_placeholder, inject_defaults)) = wrapper.extra_meta() {
-        let (gear_btn, entry) = build_config_gear_button(
+        let (gear_btn, entry, _) = build_config_gear_button(
             extra_title,
             &extra_placeholder,
             inject_defaults.as_deref(),
             initial_state.extra_args(),
             is_available,
+            false,
         );
         row.add_suffix(&gear_btn);
 
@@ -558,8 +642,10 @@ fn build_removable_builtin_wrapper_row(
         let disk_state = disk_state.clone();
         let mgr_entry = mgr.clone();
         entry.connect_changed(move |e| {
-            let new_state = FeatureState::Enabled(e.text().to_string());
-            if new_state != disk_state {
+            let text = e.text().to_string();
+            row_clone.set_subtitle(&wrapper.subtitle_note(&text));
+            let new_state = FeatureState::Enabled(text);
+            if new_state != disk_state || position_modified {
                 row_clone.add_css_class("modified-row");
             } else {
                 row_clone.remove_css_class("modified-row");
@@ -575,14 +661,20 @@ fn build_removable_builtin_wrapper_row(
     {
         let mgr = mgr;
         let on_rebuild = on_rebuild;
-        let removed_state = removed_state;
+        let removed_state = if is_global {
+            FeatureState::Disabled
+        } else {
+            FeatureState::Inherit
+        };
         remove_btn.connect_clicked(move |_| {
             if let Some(mf) = mgr.current_managed.borrow_mut().as_mut() {
                 wrapper.set_state(mf, removed_state.clone());
                 let tok = wrapper.to_token();
                 mf.wrapper_order.retain(|t| t != &tok);
+                mf.added_wrappers.retain(|t| t != &tok);
+                mf.repositioned_wrappers.retain(|t| t != &tok);
             }
-            on_rebuild(None);
+            on_rebuild();
             mgr.update_dirty_state();
         });
     }
@@ -591,207 +683,605 @@ fn build_removable_builtin_wrapper_row(
     row.upcast()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_inherited_builtin_wrapper_row(
     wrapper: BuiltinWrapper,
     initial_state: &FeatureState,
     disk_state: &FeatureState,
     global_state: &FeatureState,
+    position_modified: bool,
     mgr: ManagerWindow,
+    global_managed: Option<ManagedFeatures>,
     on_rebuild: RebuildWrappersFn,
 ) -> gtk4::Widget {
-    let (is_available, subtitle, _) = wrapper.availability();
+    let (is_available, _, _) = wrapper.availability();
+    let is_active = !matches!(initial_state, FeatureState::Disabled);
     let is_overridden = initial_state.is_enabled();
-    let is_inherited_active = matches!(initial_state, FeatureState::Inherit);
-    let disk_inherited_active = matches!(disk_state, FeatureState::Inherit);
 
-    let effective_subtitle = if let Some(sub) = subtitle {
-        sub
-    } else if wrapper.extra_meta().is_some() && !global_state.extra_args().trim().is_empty() {
-        format!("Inherited from global ({})", global_state.extra_args().trim())
-    } else {
-        "Inherited from global".to_string()
+    let effective_args = match initial_state {
+        FeatureState::Enabled(args) => args.as_str(),
+        _ => global_state.extra_args(),
     };
+    let effective_subtitle = wrapper.subtitle_note(effective_args);
 
     let row = adw::ActionRow::builder()
         .title(wrapper.title())
         .subtitle(effective_subtitle)
         .use_markup(false)
         .build();
-    if is_inherited_active != disk_inherited_active {
+    if initial_state != disk_state || position_modified {
         row.add_css_class("modified-row");
     }
+    if !is_active {
+        row.add_css_class("disabled-wrapper-row");
+    }
 
-    let check_tooltip = if is_overridden {
-        "Overridden below — remove the overriding wrapper first to re-enable"
-    } else if !is_available {
+    if is_active {
+        let drag_handle = build_drag_handle_and_wire_dnd(
+            row.upcast_ref(),
+            wrapper.to_token(),
+            mgr.clone(),
+            global_managed,
+            false,
+            on_rebuild.clone(),
+        );
+        row.add_prefix(&drag_handle);
+    } else {
+        row.add_prefix(&build_disabled_drag_handle());
+    }
+
+    if let Some((extra_title, extra_placeholder, inject_defaults)) = wrapper.extra_meta() {
+        let (gear_btn, entry, reset_opt) = build_config_gear_button(
+            extra_title,
+            &extra_placeholder,
+            inject_defaults.as_deref(),
+            effective_args,
+            is_available && is_active,
+            true,
+        );
+        row.add_suffix(&gear_btn);
+
+        let suppress_change = Rc::new(Cell::new(false));
+        if let Some(ref reset_btn) = reset_opt {
+            reset_btn.set_sensitive(is_overridden);
+            let reset_btn_c = reset_btn.clone();
+            let entry_c = entry.clone();
+            let row_c = row.clone();
+            let disk_state_c = disk_state.clone();
+            let mgr_c = mgr.clone();
+            let global_args = global_state.extra_args().to_string();
+            let suppress_c = suppress_change.clone();
+            reset_btn.connect_clicked(move |_| {
+                suppress_c.set(true);
+                entry_c.set_text(&global_args);
+                suppress_c.set(false);
+                row_c.set_subtitle(&wrapper.subtitle_note(&global_args));
+                reset_btn_c.set_sensitive(false);
+                if FeatureState::Inherit != disk_state_c || position_modified {
+                    row_c.add_css_class("modified-row");
+                } else {
+                    row_c.remove_css_class("modified-row");
+                }
+                if let Some(mf) = mgr_c.current_managed.borrow_mut().as_mut() {
+                    wrapper.set_state(mf, FeatureState::Inherit);
+                }
+                mgr_c.update_dirty_state();
+            });
+        }
+
+        let row_clone = row.clone();
+        let disk_state = disk_state.clone();
+        let mgr_entry = mgr.clone();
+        let reset_for_change = reset_opt;
+        entry.connect_changed(move |e| {
+            if suppress_change.get() {
+                return;
+            }
+            let text = e.text().to_string();
+            row_clone.set_subtitle(&wrapper.subtitle_note(&text));
+            let new_state = FeatureState::Enabled(text);
+            if let Some(ref rb) = reset_for_change {
+                rb.set_sensitive(true);
+            }
+            if new_state != disk_state || position_modified {
+                row_clone.add_css_class("modified-row");
+            } else {
+                row_clone.remove_css_class("modified-row");
+            }
+            if let Some(mf) = mgr_entry.current_managed.borrow_mut().as_mut() {
+                wrapper.set_state(mf, new_state);
+            }
+            mgr_entry.update_dirty_state();
+        });
+    }
+
+    let check_tooltip = if !is_available {
         "Wrapper is not available on this system"
-    } else if is_inherited_active {
+    } else if is_active {
         "Disable inherited wrapper"
     } else {
         "Enable inherited wrapper"
     };
 
     let check = gtk4::CheckButton::builder()
-        .active(is_inherited_active)
+        .active(is_active)
+        .halign(gtk4::Align::Center)
         .valign(gtk4::Align::Center)
-        .sensitive(is_available && !is_overridden)
+        .sensitive(is_available)
         .build();
 
     let check_box = gtk4::Box::builder()
         .valign(gtk4::Align::Center)
+        .halign(gtk4::Align::Center)
+        .width_request(34)
         .tooltip_text(check_tooltip)
         .build();
     check_box.append(&check);
-    row.add_prefix(&check_box);
+    row.add_suffix(&check_box);
 
     check.connect_toggled(move |btn| {
-        if !is_available || is_overridden {
+        if !is_available {
             return;
         }
-        let new_state = if btn.is_active() {
-            FeatureState::Inherit
-        } else {
-            FeatureState::Disabled
-        };
+        let enabling = btn.is_active();
         if let Some(mf) = mgr.current_managed.borrow_mut().as_mut() {
-            wrapper.set_state(mf, new_state);
+            let tok = wrapper.to_token();
+            if enabling {
+                wrapper.set_state(mf, FeatureState::Inherit);
+            } else {
+                wrapper.set_state(mf, FeatureState::Disabled);
+                mf.wrapper_order.retain(|t| t != &tok);
+                mf.repositioned_wrappers.retain(|t| t != &tok);
+                mf.added_wrappers.retain(|t| t != &tok);
+            }
         }
-        on_rebuild(None);
+        on_rebuild();
         mgr.update_dirty_state();
     });
 
     row.upcast()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_inherited_custom_wrapper_row(
-    template: &str,
+    global_cw: &CustomWrapper,
+    game_override: Option<&CustomWrapper>,
     is_disabled: bool,
+    disk_override_template: Option<&str>,
     disk_disabled: bool,
+    position_modified: bool,
     mgr: ManagerWindow,
+    global_managed: Option<ManagedFeatures>,
+    on_rebuild: RebuildWrappersFn,
 ) -> gtk4::Widget {
+    let is_active = !is_disabled;
+    let is_overridden = game_override.is_some();
+    let effective_template = game_override
+        .map(|cw| cw.template.as_str())
+        .unwrap_or(global_cw.template.as_str());
+    let cur_override_template = game_override.map(|cw| cw.template.as_str());
+
     let row = adw::ActionRow::builder()
-        .title(template)
+        .title(&global_cw.name)
+        .subtitle(effective_template)
         .use_markup(false)
-        .subtitle("Inherited from global")
         .build();
 
-    if is_disabled != disk_disabled {
-        row.add_css_class("modified-row");
+    if is_active {
+        let drag_handle = build_drag_handle_and_wire_dnd(
+            row.upcast_ref(),
+            WrapperToken::Custom(global_cw.name.clone()),
+            mgr.clone(),
+            global_managed,
+            false,
+            on_rebuild.clone(),
+        );
+        row.add_prefix(&drag_handle);
+    } else {
+        row.add_prefix(&build_disabled_drag_handle());
     }
 
+    if is_disabled != disk_disabled || cur_override_template != disk_override_template || position_modified {
+        row.add_css_class("modified-row");
+    }
+    if !is_active {
+        row.add_css_class("disabled-wrapper-row");
+    }
+
+    let (gear_btn, entry, reset_opt) = build_config_gear_button(
+        "Command",
+        "e.g. foobar %command%",
+        None,
+        effective_template,
+        is_active,
+        true,
+    );
+    row.add_suffix(&gear_btn);
+
+    let suppress_change = Rc::new(Cell::new(false));
+    if let Some(ref reset_btn) = reset_opt {
+        reset_btn.set_sensitive(is_overridden);
+        let reset_btn_c = reset_btn.clone();
+        let entry_c = entry.clone();
+        let row_c = row.clone();
+        let wrapper_name = global_cw.name.clone();
+        let global_tpl = global_cw.template.clone();
+        let disk_ovr = disk_override_template.map(str::to_string);
+        let mgr_c = mgr.clone();
+        let suppress_c = suppress_change.clone();
+        reset_btn.connect_clicked(move |_| {
+            suppress_c.set(true);
+            entry_c.set_text(&global_tpl);
+            suppress_c.set(false);
+            row_c.set_subtitle(&global_tpl);
+            reset_btn_c.set_sensitive(false);
+            if is_disabled != disk_disabled || disk_ovr.is_some() || position_modified {
+                row_c.add_css_class("modified-row");
+            } else {
+                row_c.remove_css_class("modified-row");
+            }
+            if let Some(mf) = mgr_c.current_managed.borrow_mut().as_mut() {
+                mf.custom_wrappers
+                    .retain(|w| !w.name.eq_ignore_ascii_case(&wrapper_name));
+            }
+            mgr_c.update_dirty_state();
+        });
+    }
+
+    {
+        let row_clone = row.clone();
+        let wrapper_name = global_cw.name.clone();
+        let disk_ovr = disk_override_template.map(str::to_string);
+        let mgr_entry = mgr.clone();
+        let reset_for_change = reset_opt;
+        entry.connect_changed(move |e| {
+            if suppress_change.get() {
+                return;
+            }
+            let text = e.text().to_string();
+            row_clone.set_subtitle(&text);
+            if let Some(ref rb) = reset_for_change {
+                rb.set_sensitive(true);
+            }
+            if let Some(mf) = mgr_entry.current_managed.borrow_mut().as_mut() {
+                mf.set_inherited_custom_wrapper_override(&wrapper_name, &text);
+            }
+            if is_disabled != disk_disabled || disk_ovr.as_deref() != Some(text.as_str()) || position_modified {
+                row_clone.add_css_class("modified-row");
+            } else {
+                row_clone.remove_css_class("modified-row");
+            }
+            mgr_entry.update_dirty_state();
+        });
+    }
+
+    let check_tooltip = if is_active {
+        "Disable inherited wrapper"
+    } else {
+        "Enable inherited wrapper"
+    };
+
     let check = gtk4::CheckButton::builder()
-        .active(!is_disabled)
+        .active(is_active)
+        .halign(gtk4::Align::Center)
         .valign(gtk4::Align::Center)
-        .tooltip_text("Enable inherited wrapper")
         .build();
 
-    let template_str = template.to_string();
-    let row_clone = row.clone();
+    let check_box = gtk4::Box::builder()
+        .valign(gtk4::Align::Center)
+        .halign(gtk4::Align::Center)
+        .width_request(34)
+        .tooltip_text(check_tooltip)
+        .build();
+    check_box.append(&check);
+    row.add_suffix(&check_box);
+
+    let wrapper_name = global_cw.name.clone();
     check.connect_toggled(move |btn| {
         let now_disabled = !btn.is_active();
         if let Some(mf) = mgr.current_managed.borrow_mut().as_mut() {
-            mf.disabled_custom_wrappers.retain(|w| w.trim() != template_str.trim());
+            mf.disabled_custom_wrappers
+                .retain(|w| !w.eq_ignore_ascii_case(&wrapper_name));
             if now_disabled {
-                mf.disabled_custom_wrappers.push(template_str.clone());
+                mf.disabled_custom_wrappers.push(wrapper_name.clone());
+                mf.custom_wrappers
+                    .retain(|w| !w.name.eq_ignore_ascii_case(&wrapper_name));
+                let tok = WrapperToken::Custom(wrapper_name.clone());
+                mf.wrapper_order.retain(|t| t != &tok);
+                mf.repositioned_wrappers.retain(|t| t != &tok);
+                mf.added_wrappers.retain(|t| t != &tok);
             }
         }
-        if now_disabled != disk_disabled {
-            row_clone.add_css_class("modified-row");
-        } else {
-            row_clone.remove_css_class("modified-row");
-        }
+        on_rebuild();
         mgr.update_dirty_state();
     });
 
-    row.add_prefix(&check);
     row.upcast()
 }
 
 fn build_custom_wrapper_row(
-    cw_idx: usize,
-    template: &str,
-    disk_wrappers: &[String],
+    cw: &CustomWrapper,
+    disk_wrappers: &[CustomWrapper],
+    position_modified: bool,
     mgr: ManagerWindow,
+    global_managed: Option<ManagedFeatures>,
+    is_global: bool,
     on_rebuild: RebuildWrappersFn,
-) -> (gtk4::Widget, gtk4::Entry) {
-    let row = non_activatable_row();
-    let disk_match = disk_wrappers.get(cw_idx).map(|s| s.as_str()) == Some(template);
-    if !disk_match && !template.trim().is_empty() {
+) -> gtk4::Widget {
+    let row = adw::ActionRow::builder()
+        .title(&cw.name)
+        .subtitle(&cw.template)
+        .use_markup(false)
+        .build();
+
+    let disk_match = disk_wrappers
+        .iter()
+        .find(|d| d.name.eq_ignore_ascii_case(&cw.name))
+        .map(|d| d.template.as_str())
+        == Some(cw.template.as_str());
+    if !disk_match || position_modified {
         row.add_css_class("modified-row");
     }
 
-    let hbox = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Horizontal)
-        .spacing(8)
-        .margin_top(8)
-        .margin_bottom(8)
-        .margin_start(12)
-        .margin_end(12)
-        .build();
-
     let drag_handle = build_drag_handle_and_wire_dnd(
         row.upcast_ref(),
-        WrapperToken::Custom(cw_idx),
+        WrapperToken::Custom(cw.name.clone()),
         mgr.clone(),
+        global_managed,
+        is_global,
         on_rebuild.clone(),
     );
+    row.add_prefix(&drag_handle);
 
-    let entry = gtk4::Entry::builder()
-        .text(template)
-        .placeholder_text("e.g. prime-run %command%")
-        .tooltip_text("Steam launch-style wrapper (%command% is replaced by the game command)")
-        .hexpand(true)
-        .valign(gtk4::Align::Center)
-        .css_classes(["monospace"])
-        .build();
-
-    let remove_btn = build_remove_wrapper_button();
-
-    hbox.append(&drag_handle);
-    hbox.append(&entry);
-    hbox.append(&remove_btn);
-    row.set_child(Some(&hbox));
+    let (gear_btn, entry, _) =
+        build_config_gear_button("Command", "e.g. foobar %command%", None, &cw.template, true, false);
+    row.add_suffix(&gear_btn);
 
     {
         let row_clone = row.clone();
+        let wrapper_name = cw.name.clone();
         let disk_wrappers = disk_wrappers.to_vec();
-        let mgr = mgr.clone();
+        let mgr_entry = mgr.clone();
         entry.connect_changed(move |e| {
             let text = e.text().to_string();
-            if let Some(mf) = mgr.current_managed.borrow_mut().as_mut() {
-                if let Some(slot) = mf.custom_wrappers.get_mut(cw_idx) {
-                    *slot = text.clone();
+            row_clone.set_subtitle(&text);
+            if let Some(mf) = mgr_entry.current_managed.borrow_mut().as_mut() {
+                if let Some(slot) = mf
+                    .custom_wrappers
+                    .iter_mut()
+                    .find(|w| w.name.eq_ignore_ascii_case(&wrapper_name))
+                {
+                    slot.template = text.clone();
                 }
             }
-            let matches_disk = disk_wrappers.get(cw_idx).map(|s| s.as_str()) == Some(text.as_str())
-                || (text.trim().is_empty() && disk_wrappers.get(cw_idx).is_none());
-            if matches_disk {
+            let matches_disk = disk_wrappers
+                .iter()
+                .find(|d| d.name.eq_ignore_ascii_case(&wrapper_name))
+                .map(|d| d.template.as_str())
+                == Some(text.as_str());
+            if matches_disk && !position_modified {
                 row_clone.remove_css_class("modified-row");
             } else {
                 row_clone.add_css_class("modified-row");
             }
-            mgr.update_dirty_state();
+            mgr_entry.update_dirty_state();
         });
     }
 
+    let remove_btn = build_remove_wrapper_button();
     {
+        let wrapper_name = cw.name.clone();
         let mgr = mgr;
         let on_rebuild = on_rebuild;
         remove_btn.connect_clicked(move |_| {
             if let Some(mf) = mgr.current_managed.borrow_mut().as_mut() {
-                mf.remove_custom_wrapper(cw_idx);
+                mf.remove_custom_wrapper(&wrapper_name);
             }
-            on_rebuild(None);
+            on_rebuild();
             mgr.update_dirty_state();
         });
     }
+    row.add_suffix(&remove_btn);
 
-    (row.upcast(), entry)
+    row.upcast()
+}
+
+fn open_add_custom_wrapper_dialog(
+    mgr: ManagerWindow,
+    global_managed: Option<ManagedFeatures>,
+    is_global: bool,
+    on_rebuild: RebuildWrappersFn,
+) {
+    let dialog = adw::Dialog::builder()
+        .title("Add custom wrapper")
+        .content_width(400)
+        .follows_content_size(true)
+        .can_close(true)
+        .build();
+
+    let content = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(12)
+        .margin_top(16)
+        .margin_bottom(16)
+        .margin_start(18)
+        .margin_end(18)
+        .build();
+
+    let heading = gtk4::Label::builder()
+        .label("Add custom wrapper")
+        .css_classes(["title-3"])
+        .halign(gtk4::Align::Start)
+        .build();
+    content.append(&heading);
+
+    let name_label = gtk4::Label::builder()
+        .label("Name")
+        .css_classes(["heading"])
+        .halign(gtk4::Align::Start)
+        .build();
+    let name_entry = gtk4::Entry::builder()
+        .placeholder_text("e.g. foobar")
+        .hexpand(true)
+        .build();
+    let error_label = gtk4::Label::builder()
+        .css_classes(["caption", "error"])
+        .halign(gtk4::Align::Start)
+        .wrap(true)
+        .visible(false)
+        .build();
+
+    let cmd_label = gtk4::Label::builder()
+        .label("Command")
+        .css_classes(["heading"])
+        .halign(gtk4::Align::Start)
+        .margin_top(4)
+        .build();
+    let cmd_entry = gtk4::Entry::builder()
+        .placeholder_text("e.g. foobar %command%")
+        .tooltip_text("Steam launch-style wrapper (%command% is replaced by the game command)")
+        .css_classes(["monospace"])
+        .hexpand(true)
+        .build();
+
+    let actions_row = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .halign(gtk4::Align::End)
+        .margin_top(8)
+        .build();
+    let cancel_btn = gtk4::Button::builder().label("Cancel").build();
+    let add_btn = gtk4::Button::builder()
+        .label("Add")
+        .css_classes(["suggested-action"])
+        .sensitive(false)
+        .build();
+    actions_row.append(&cancel_btn);
+    actions_row.append(&add_btn);
+
+    content.append(&name_label);
+    content.append(&name_entry);
+    content.append(&error_label);
+    content.append(&cmd_label);
+    content.append(&cmd_entry);
+    content.append(&actions_row);
+    dialog.set_child(Some(&content));
+    dialog.set_default_widget(Some(&add_btn));
+    dialog.set_focus(Some(&name_entry));
+
+    let validate = {
+        let mgr = mgr.clone();
+        let global_managed = global_managed;
+        let name_entry = name_entry.clone();
+        let cmd_entry = cmd_entry.clone();
+        let error_label = error_label;
+        let add_btn = add_btn.clone();
+        move || {
+            let raw_name = name_entry.text().to_string();
+            let norm = sanitize_wrapper_name(&raw_name);
+            let cmd_non_empty = !cmd_entry.text().trim().is_empty();
+
+            let err: Option<String> = if raw_name.trim().is_empty() {
+                None
+            } else if norm.is_empty() {
+                Some("Name must contain letters or digits".to_string())
+            } else if is_reserved_wrapper_name(&norm) {
+                Some(format!("'{}' is a built-in wrapper name", norm))
+            } else if mgr
+                .current_managed
+                .borrow()
+                .as_ref()
+                .is_some_and(|mf| mf.custom_wrappers.iter().any(|w| w.name.eq_ignore_ascii_case(&norm)))
+            {
+                Some(format!("Wrapper '{}' is already in this list", norm))
+            } else if !is_global
+                && global_managed.as_ref().is_some_and(|gm| {
+                    gm.custom_wrappers
+                        .iter()
+                        .any(|w| w.name.eq_ignore_ascii_case(&norm) && !w.template.trim().is_empty())
+                })
+            {
+                Some(format!(
+                    "'{}' is inherited from global — customize it in the list",
+                    norm
+                ))
+            } else {
+                None
+            };
+
+            if let Some(msg) = &err {
+                error_label.set_label(msg);
+                error_label.set_visible(true);
+            } else {
+                error_label.set_visible(false);
+            }
+
+            add_btn.set_sensitive(err.is_none() && !norm.is_empty() && cmd_non_empty);
+        }
+    };
+
+    {
+        let validate = validate.clone();
+        name_entry.connect_changed(move |_| validate());
+    }
+    {
+        let validate = validate;
+        cmd_entry.connect_changed(move |_| validate());
+    }
+
+    {
+        let dialog = dialog.clone();
+        cancel_btn.connect_clicked(move |_| {
+            dialog.close();
+        });
+    }
+
+    {
+        let dialog = dialog.clone();
+        let mgr_add = mgr.clone();
+        let name_entry_c = name_entry.clone();
+        let cmd_entry_c = cmd_entry.clone();
+        add_btn.connect_clicked(move |_| {
+            let norm = sanitize_wrapper_name(&name_entry_c.text());
+            let cmd = cmd_entry_c.text().trim().to_string();
+            if norm.is_empty() || cmd.is_empty() {
+                return;
+            }
+            if let Some(mf) = mgr_add.current_managed.borrow_mut().as_mut() {
+                mf.add_custom_wrapper(&norm, &cmd);
+                mf.disabled_custom_wrappers.retain(|d| !d.eq_ignore_ascii_case(&norm));
+            }
+            on_rebuild();
+            mgr_add.update_dirty_state();
+            dialog.close();
+        });
+    }
+
+    {
+        let add_btn = add_btn.clone();
+        let cmd_entry = cmd_entry.clone();
+        name_entry.connect_activate(move |_| {
+            if add_btn.is_sensitive() {
+                add_btn.emit_clicked();
+            } else {
+                cmd_entry.grab_focus();
+            }
+        });
+    }
+    cmd_entry.connect_activate(move |_| {
+        if add_btn.is_sensitive() {
+            add_btn.emit_clicked();
+        }
+    });
+
+    dialog.present(Some(&mgr.window));
 }
 
 fn build_add_wrapper_row(
     remaining: &[BuiltinWrapper],
     mgr: ManagerWindow,
+    global_managed: Option<ManagedFeatures>,
+    is_global: bool,
     on_rebuild: RebuildWrappersFn,
 ) -> gtk4::Widget {
     let row = non_activatable_row();
@@ -832,11 +1322,20 @@ fn build_add_wrapper_row(
             if let Some(mf) = mgr.current_managed.borrow_mut().as_mut() {
                 wrapper.set_state(mf, FeatureState::Enabled(String::new()));
                 let tok = wrapper.to_token();
-                if !mf.wrapper_order.is_empty() && !mf.wrapper_order.contains(&tok) {
-                    mf.wrapper_order.push(tok);
+                if is_global {
+                    if !mf.wrapper_order.is_empty() && !mf.wrapper_order.contains(&tok) {
+                        mf.wrapper_order.push(tok);
+                    }
+                } else {
+                    if !mf.added_wrappers.contains(&tok) {
+                        mf.added_wrappers.push(tok.clone());
+                    }
+                    if !mf.wrapper_order.contains(&tok) {
+                        mf.wrapper_order.push(tok);
+                    }
                 }
             }
-            on_rebuild(None);
+            on_rebuild();
             mgr.update_dirty_state();
         });
         popover_box.append(&btn);
@@ -856,16 +1355,12 @@ fn build_add_wrapper_row(
         .build();
     {
         let pop = popover.clone();
-        let mgr = mgr.clone();
+        let mgr = mgr;
+        let global_managed = global_managed;
         let on_rebuild = on_rebuild;
         custom_btn.connect_clicked(move |_| {
             pop.popdown();
-            let new_idx = {
-                let mut guard = mgr.current_managed.borrow_mut();
-                guard.as_mut().map(|mf| mf.add_custom_wrapper())
-            };
-            on_rebuild(new_idx);
-            mgr.update_dirty_state();
+            open_add_custom_wrapper_dialog(mgr.clone(), global_managed.clone(), is_global, on_rebuild.clone());
         });
     }
     popover_box.append(&custom_btn);
@@ -903,7 +1398,55 @@ fn build_add_wrapper_row(
     row.upcast()
 }
 
-type RebuildWrappersFn = Rc<dyn Fn(Option<usize>)>;
+type RebuildWrappersFn = Rc<dyn Fn()>;
+
+fn compute_game_wrapper_display_order(
+    global_managed: Option<&ManagedFeatures>,
+    game_managed: &ManagedFeatures,
+) -> Vec<WrapperToken> {
+    let mut display = crate::config::resolve_effective_wrapper_order(global_managed, Some(game_managed));
+    let Some(gm) = global_managed else {
+        return display;
+    };
+    let global_enabled: Vec<WrapperToken> = gm
+        .normalized_wrapper_order()
+        .into_iter()
+        .filter(|tok| {
+            if let Some(w) = BuiltinWrapper::from_token(tok) {
+                w.get_state(gm).is_enabled()
+            } else if let WrapperToken::Custom(name) = tok {
+                gm.custom_wrappers
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(name) && !c.template.trim().is_empty())
+            } else {
+                false
+            }
+        })
+        .collect();
+
+    let mut fallback_idx = 0usize;
+    for (idx, tok) in global_enabled.iter().enumerate() {
+        if display.contains(tok) {
+            continue;
+        }
+        let insert_pos = global_enabled[..idx]
+            .iter()
+            .rev()
+            .find_map(|prev| display.iter().position(|t| t == prev).map(|p| p + 1))
+            .or_else(|| {
+                global_enabled[idx + 1..]
+                    .iter()
+                    .find_map(|next| display.iter().position(|t| t == next))
+            })
+            .unwrap_or_else(|| {
+                let p = fallback_idx.min(display.len());
+                fallback_idx += 1;
+                p
+            });
+        display.insert(insert_pos, tok.clone());
+    }
+    display
+}
 
 fn build_wrappers_group(
     mgr: &ManagerWindow,
@@ -925,7 +1468,7 @@ fn build_wrappers_group(
         let disk_managed = disk_managed.clone();
         let global_managed = global_managed.clone();
         let rebuild_cell = rebuild_cell.clone();
-        Rc::new(move |focus_custom_idx: Option<usize>| {
+        Rc::new(move || {
             for w in rendered_rows.borrow_mut().drain(..) {
                 group.remove(&w);
             }
@@ -938,121 +1481,135 @@ fn build_wrappers_group(
             };
 
             let mut new_widgets: Vec<gtk4::Widget> = Vec::new();
-            let mut focus_entry: Option<gtk4::Entry> = None;
 
             if is_global {
-                for tok in managed.normalized_wrapper_order() {
-                    if let Some(wrapper) = BuiltinWrapper::from_token(&tok) {
+                let cur_order = managed.normalized_wrapper_order();
+                let disk_order = disk_managed.normalized_wrapper_order();
+                for (pos, tok) in cur_order.iter().enumerate() {
+                    let pos_modified = disk_order.iter().position(|t| t == tok) != Some(pos);
+                    if let Some(wrapper) = BuiltinWrapper::from_token(tok) {
                         let state = wrapper.get_state(&managed);
                         if state.is_enabled() {
                             let w = build_removable_builtin_wrapper_row(
                                 wrapper,
                                 state,
                                 wrapper.get_state(&disk_managed),
-                                FeatureState::Disabled,
+                                pos_modified,
                                 mgr.clone(),
+                                None,
+                                true,
                                 on_rebuild.clone(),
                             );
                             group.add(&w);
                             new_widgets.push(w);
                         }
-                    } else if let WrapperToken::Custom(cw_idx) = tok {
-                        if let Some(template) = managed.custom_wrappers.get(cw_idx) {
-                            let (w, entry) = build_custom_wrapper_row(
-                                cw_idx,
-                                template,
+                    } else if let WrapperToken::Custom(name) = tok {
+                        if let Some(cw) = managed
+                            .custom_wrappers
+                            .iter()
+                            .find(|c| c.name.eq_ignore_ascii_case(name))
+                        {
+                            let w = build_custom_wrapper_row(
+                                cw,
                                 &disk_managed.custom_wrappers,
+                                pos_modified,
                                 mgr.clone(),
+                                None,
+                                true,
                                 on_rebuild.clone(),
                             );
-                            if focus_custom_idx == Some(cw_idx) {
-                                focus_entry = Some(entry);
-                            }
                             group.add(&w);
                             new_widgets.push(w);
                         }
                     }
                 }
             } else {
-                // Game view:
-                // 1. Inherited list from global at the top, with checkbox to disable
-                if let Some(ref gm) = global_managed {
-                    for tok in gm.normalized_wrapper_order() {
-                        if let Some(wrapper) = BuiltinWrapper::from_token(&tok) {
-                            let g_state = wrapper.get_state(gm);
-                            if g_state.is_enabled() {
-                                let w = build_inherited_builtin_wrapper_row(
+                let cur_active =
+                    crate::config::resolve_effective_wrapper_order(global_managed.as_ref(), Some(&managed));
+                let disk_active =
+                    crate::config::resolve_effective_wrapper_order(global_managed.as_ref(), Some(&disk_managed));
+                for tok in compute_game_wrapper_display_order(global_managed.as_ref(), &managed) {
+                    let pos_modified = (managed.repositioned_wrappers.contains(&tok)
+                        != disk_managed.repositioned_wrappers.contains(&tok))
+                        || (managed.repositioned_wrappers.contains(&tok)
+                            && cur_active.iter().position(|t| t == &tok) != disk_active.iter().position(|t| t == &tok));
+                    if let Some(wrapper) = BuiltinWrapper::from_token(&tok) {
+                        let global_state = global_managed.as_ref().map(|gm| wrapper.get_state(gm));
+                        if let Some(gs) = global_state.filter(|s| s.is_enabled()) {
+                            let w = build_inherited_builtin_wrapper_row(
+                                wrapper,
+                                wrapper.get_state(&managed),
+                                wrapper.get_state(&disk_managed),
+                                gs,
+                                pos_modified,
+                                mgr.clone(),
+                                global_managed.clone(),
+                                on_rebuild.clone(),
+                            );
+                            group.add(&w);
+                            new_widgets.push(w);
+                        } else {
+                            let state = wrapper.get_state(&managed);
+                            if state.is_enabled() {
+                                let w = build_removable_builtin_wrapper_row(
                                     wrapper,
-                                    wrapper.get_state(&managed),
+                                    state,
                                     wrapper.get_state(&disk_managed),
-                                    g_state,
+                                    pos_modified,
                                     mgr.clone(),
+                                    global_managed.clone(),
+                                    false,
                                     on_rebuild.clone(),
                                 );
                                 group.add(&w);
                                 new_widgets.push(w);
                             }
-                        } else if let WrapperToken::Custom(cw_idx) = tok {
-                            if let Some(template) = gm.custom_wrappers.get(cw_idx) {
-                                if !template.trim().is_empty() {
-                                    let is_disabled = managed
-                                        .disabled_custom_wrappers
-                                        .iter()
-                                        .any(|d| d.trim() == template.trim());
-                                    let disk_disabled = disk_managed
-                                        .disabled_custom_wrappers
-                                        .iter()
-                                        .any(|d| d.trim() == template.trim());
-                                    let w = build_inherited_custom_wrapper_row(
-                                        template,
-                                        is_disabled,
-                                        disk_disabled,
-                                        mgr.clone(),
-                                    );
-                                    group.add(&w);
-                                    new_widgets.push(w);
-                                }
-                            }
                         }
-                    }
-                }
-
-                // 2. Game-added wrappers at the end, with drag handle + trash icon
-                for tok in managed.normalized_wrapper_order() {
-                    if let Some(wrapper) = BuiltinWrapper::from_token(&tok) {
-                        let inherited = global_managed
-                            .as_ref()
-                            .is_some_and(|gm| wrapper.get_state(gm).is_enabled());
-                        let state = wrapper.get_state(&managed);
-                        if state.is_enabled() {
-                            let removed_state = if inherited {
-                                FeatureState::Disabled
-                            } else {
-                                FeatureState::Inherit
-                            };
-                            let w = build_removable_builtin_wrapper_row(
-                                wrapper,
-                                state,
-                                wrapper.get_state(&disk_managed),
-                                removed_state,
+                    } else if let WrapperToken::Custom(name) = &tok {
+                        let global_cw = global_managed.as_ref().and_then(|gm| {
+                            gm.custom_wrappers
+                                .iter()
+                                .find(|c| c.name.eq_ignore_ascii_case(name) && !c.template.trim().is_empty())
+                        });
+                        if let Some(gcw) = global_cw {
+                            let game_override = managed
+                                .custom_wrappers
+                                .iter()
+                                .find(|c| c.name.eq_ignore_ascii_case(name));
+                            let disk_override = disk_managed
+                                .custom_wrappers
+                                .iter()
+                                .find(|c| c.name.eq_ignore_ascii_case(name))
+                                .map(|c| c.template.as_str());
+                            let is_disabled = managed.is_token_disabled(&tok);
+                            let disk_disabled = disk_managed.is_token_disabled(&tok);
+                            let w = build_inherited_custom_wrapper_row(
+                                gcw,
+                                game_override,
+                                is_disabled,
+                                disk_override,
+                                disk_disabled,
+                                pos_modified,
                                 mgr.clone(),
+                                global_managed.clone(),
                                 on_rebuild.clone(),
                             );
                             group.add(&w);
                             new_widgets.push(w);
-                        }
-                    } else if let WrapperToken::Custom(cw_idx) = tok {
-                        if let Some(template) = managed.custom_wrappers.get(cw_idx) {
-                            let (w, entry) = build_custom_wrapper_row(
-                                cw_idx,
-                                template,
+                        } else if let Some(cw) = managed
+                            .custom_wrappers
+                            .iter()
+                            .find(|c| c.name.eq_ignore_ascii_case(name))
+                        {
+                            let w = build_custom_wrapper_row(
+                                cw,
                                 &disk_managed.custom_wrappers,
+                                pos_modified,
                                 mgr.clone(),
+                                global_managed.clone(),
+                                false,
                                 on_rebuild.clone(),
                             );
-                            if focus_custom_idx == Some(cw_idx) {
-                                focus_entry = Some(entry);
-                            }
                             group.add(&w);
                             new_widgets.push(w);
                         }
@@ -1061,209 +1618,61 @@ fn build_wrappers_group(
             }
 
             let remaining = remaining_builtin_wrappers(&managed, global_managed.as_ref(), is_global);
-            let add_row = build_add_wrapper_row(&remaining, mgr.clone(), on_rebuild);
+            let add_row = build_add_wrapper_row(&remaining, mgr.clone(), global_managed.clone(), is_global, on_rebuild);
             group.add(&add_row);
             new_widgets.push(add_row);
 
             *rendered_rows.borrow_mut() = new_widgets;
-
-            if let Some(entry) = focus_entry {
-                entry.grab_focus();
-            }
         })
     };
 
     *rebuild_cell.borrow_mut() = Some(rebuild.clone());
-    rebuild(None);
+    rebuild();
     group
 }
 
-fn build_vram_row(
-    mgr: &ManagerWindow,
-    managed: &ManagedFeatures,
-    disk_managed: &ManagedFeatures,
+fn resolve_mib_global_value(
     global_managed: Option<&ManagedFeatures>,
-    is_global: bool,
-) -> adw::ActionRow {
-    let is_overridden = is_global || !matches!(managed.reserve_vram, FeatureState::Inherit);
-    let disk_vram = disk_managed.reserve_vram.clone();
-
-    let global_mb = global_managed
-        .as_ref()
-        .and_then(|gm| {
-            if gm.reserve_vram.is_enabled() {
-                Some(gm.reserve_vram.extra_args().to_string())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| "0".to_string());
-
-    let initial_mb = if is_overridden {
-        match &managed.reserve_vram {
+    get_state: fn(&ManagedFeatures) -> &FeatureState,
+    default_global_mb: &str,
+) -> String {
+    global_managed
+        .map(|gm| match get_state(gm) {
             FeatureState::Enabled(mb) => mb.clone(),
             FeatureState::Disabled => "0".to_string(),
-            FeatureState::Inherit => global_mb.clone(),
-        }
-    } else {
-        global_mb.clone()
-    };
-
-    let row = adw::ActionRow::builder().title("Reserve VRAM headroom").build();
-
-    if managed.reserve_vram != disk_managed.reserve_vram {
-        row.add_css_class("modified-row");
-    }
-
-    let is_vram_editable = is_global || is_overridden;
-
-    let overlay = gtk4::Overlay::builder()
-        .valign(gtk4::Align::Center)
-        .halign(gtk4::Align::End)
-        .build();
-
-    let vram_entry = gtk4::Entry::builder()
-        .text(&initial_mb)
-        .placeholder_text("0")
-        .tooltip_text("Use 0 to disable")
-        .input_purpose(gtk4::InputPurpose::Digits)
-        .valign(gtk4::Align::Center)
-        .halign(gtk4::Align::End)
-        .width_chars(6)
-        .max_width_chars(8)
-        .editable(is_vram_editable)
-        .sensitive(is_vram_editable)
-        .css_classes(["monospace", "vram-entry"])
-        .build();
-
-    gtk4::prelude::EditableExt::set_alignment(&vram_entry, 1.0);
-
-    let unit_label = gtk4::Label::builder()
-        .label("MiB")
-        .can_target(false)
-        .valign(gtk4::Align::Center)
-        .halign(gtk4::Align::End)
-        .margin_end(8)
-        .css_classes(["dim-label"])
-        .sensitive(is_vram_editable)
-        .build();
-
-    overlay.set_child(Some(&vram_entry));
-    overlay.add_overlay(&unit_label);
-
-    if !is_global {
-        let override_check = gtk4::CheckButton::builder()
-            .active(is_overridden)
-            .valign(gtk4::Align::Center)
-            .tooltip_text("Override global configuration")
-            .build();
-
-        let row_clone = row.clone();
-        let vram_entry_clone = vram_entry.clone();
-        let unit_label_clone = unit_label.clone();
-        let mgr_check = mgr.clone();
-        let g_mb = global_mb;
-        let disk_vram_clone = disk_vram.clone();
-
-        override_check.connect_toggled(move |btn| {
-            let is_active = btn.is_active();
-            vram_entry_clone.set_sensitive(is_active);
-            vram_entry_clone.set_editable(is_active);
-            unit_label_clone.set_sensitive(is_active);
-
-            if is_active {
-                let digits: String = vram_entry_clone.text().chars().filter(|c| c.is_ascii_digit()).collect();
-                let state = if digits.is_empty() || digits == "0" {
-                    FeatureState::Disabled
-                } else {
-                    FeatureState::Enabled(digits)
-                };
-                if let Some(mf) = mgr_check.current_managed.borrow_mut().as_mut() {
-                    mf.reserve_vram = state;
-                }
-            } else {
-                vram_entry_clone.set_text(&g_mb);
-                if let Some(mf) = mgr_check.current_managed.borrow_mut().as_mut() {
-                    mf.reserve_vram = FeatureState::Inherit;
-                }
-            }
-
-            let cur_state = mgr_check
-                .current_managed
-                .borrow()
-                .as_ref()
-                .map(|mf| mf.reserve_vram.clone())
-                .unwrap_or(FeatureState::Inherit);
-            if cur_state != disk_vram_clone {
-                row_clone.add_css_class("modified-row");
-            } else {
-                row_clone.remove_css_class("modified-row");
-            }
-            mgr_check.update_dirty_state();
-        });
-
-        row.add_prefix(&override_check);
-    }
-
-    row.add_suffix(&overlay);
-
-    {
-        let row_clone = row.clone();
-        let mgr_entry = mgr.clone();
-        let disk_vram_clone = disk_vram;
-        vram_entry.connect_changed(move |e| {
-            if !e.is_editable() {
-                return;
-            }
-            let raw = e.text().to_string();
-            let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-            if digits != raw {
-                e.set_text(&digits);
-                return;
-            }
-            let state = if digits.is_empty() || digits == "0" {
-                FeatureState::Disabled
-            } else {
-                FeatureState::Enabled(digits)
-            };
-            if let Some(mf) = mgr_entry.current_managed.borrow_mut().as_mut() {
-                mf.reserve_vram = state.clone();
-            }
-            if state != disk_vram_clone {
-                row_clone.add_css_class("modified-row");
-            } else {
-                row_clone.remove_css_class("modified-row");
-            }
-            mgr_entry.update_dirty_state();
-        });
-    }
-
-    row
+            FeatureState::Inherit => default_global_mb.to_string(),
+        })
+        .unwrap_or_else(|| default_global_mb.to_string())
 }
 
-fn build_shader_cache_row(
+fn mib_state_from_str(raw: &str) -> FeatureState {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || digits == "0" {
+        FeatureState::Disabled
+    } else {
+        FeatureState::Enabled(digits)
+    }
+}
+
+fn build_mib_override_row(
+    title: &str,
+    default_global_mb: &str,
     mgr: &ManagerWindow,
     managed: &ManagedFeatures,
     disk_managed: &ManagedFeatures,
     global_managed: Option<&ManagedFeatures>,
     is_global: bool,
+    get_state: fn(&ManagedFeatures) -> &FeatureState,
+    set_state: fn(&mut ManagedFeatures, FeatureState),
 ) -> adw::ActionRow {
-    let is_overridden = is_global || !matches!(managed.shader_cache_size, FeatureState::Inherit);
-    let disk_shader = disk_managed.shader_cache_size.clone();
+    let cur_state = get_state(managed);
+    let disk_state = get_state(disk_managed).clone();
+    let is_overridden = is_global || !matches!(cur_state, FeatureState::Inherit);
 
-    let global_mb = global_managed
-        .as_ref()
-        .and_then(|gm| {
-            if gm.shader_cache_size.is_enabled() {
-                Some(gm.shader_cache_size.extra_args().to_string())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| "10240".to_string());
+    let global_mb = resolve_mib_global_value(global_managed, get_state, default_global_mb);
 
     let initial_mb = if is_overridden {
-        match &managed.shader_cache_size {
+        match cur_state {
             FeatureState::Enabled(mb) => mb.clone(),
             FeatureState::Disabled => "0".to_string(),
             FeatureState::Inherit => global_mb.clone(),
@@ -1272,22 +1681,19 @@ fn build_shader_cache_row(
         global_mb.clone()
     };
 
-    let vendor = crate::config::detect_gpu_vendor();
-    let vendor_text = match vendor {
-        crate::config::GpuVendor::Unknown => "Generic GPU detected".to_string(),
-        v => format!("{} detected", v.name()),
-    };
-
-    let row = adw::ActionRow::builder()
-        .title("Shader cache size")
-        .subtitle(&vendor_text)
-        .build();
-
-    if managed.shader_cache_size != disk_managed.shader_cache_size {
+    let row = adw::ActionRow::builder().title(title).build();
+    if cur_state != &disk_state {
         row.add_css_class("modified-row");
     }
 
     let is_editable = is_global || is_overridden;
+
+    let suffix_box = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(6)
+        .valign(gtk4::Align::Center)
+        .halign(gtk4::Align::End)
+        .build();
 
     let overlay = gtk4::Overlay::builder()
         .valign(gtk4::Align::Center)
@@ -1323,50 +1729,59 @@ fn build_shader_cache_row(
     overlay.set_child(Some(&entry));
     overlay.add_overlay(&unit_label);
 
+    suffix_box.append(&overlay);
+
     if !is_global {
-        let override_check = gtk4::CheckButton::builder()
-            .active(is_overridden)
+        let check = gtk4::CheckButton::builder()
+            .active(!is_overridden)
+            .halign(gtk4::Align::Center)
             .valign(gtk4::Align::Center)
-            .tooltip_text("Override global configuration")
+            .tooltip_text("Use global configuration (uncheck to override)")
             .build();
+
+        let check_box = gtk4::Box::builder()
+            .valign(gtk4::Align::Center)
+            .halign(gtk4::Align::Center)
+            .width_request(34)
+            .build();
+        check_box.append(&check);
 
         let row_clone = row.clone();
         let entry_clone = entry.clone();
         let unit_label_clone = unit_label.clone();
         let mgr_check = mgr.clone();
         let g_mb = global_mb;
-        let disk_shader_clone = disk_shader.clone();
+        let def_mb = default_global_mb.to_string();
+        let disk_state_clone = disk_state.clone();
 
-        override_check.connect_toggled(move |btn| {
-            let is_active = btn.is_active();
-            entry_clone.set_sensitive(is_active);
-            entry_clone.set_editable(is_active);
-            unit_label_clone.set_sensitive(is_active);
-
-            if is_active {
-                let digits: String = entry_clone.text().chars().filter(|c| c.is_ascii_digit()).collect();
-                let state = if digits.is_empty() || digits == "0" {
-                    FeatureState::Disabled
-                } else {
-                    FeatureState::Enabled(digits)
-                };
+        check.connect_toggled(move |btn| {
+            let is_editable = !btn.is_active();
+            entry_clone.set_editable(false);
+            if is_editable {
+                entry_clone.set_text(&def_mb);
+                entry_clone.set_editable(true);
+                entry_clone.set_sensitive(true);
+                unit_label_clone.set_sensitive(true);
+                let state = mib_state_from_str(&def_mb);
                 if let Some(mf) = mgr_check.current_managed.borrow_mut().as_mut() {
-                    mf.shader_cache_size = state;
+                    set_state(mf, state);
                 }
             } else {
+                entry_clone.set_sensitive(false);
+                unit_label_clone.set_sensitive(false);
                 entry_clone.set_text(&g_mb);
                 if let Some(mf) = mgr_check.current_managed.borrow_mut().as_mut() {
-                    mf.shader_cache_size = FeatureState::Inherit;
+                    set_state(mf, FeatureState::Inherit);
                 }
             }
 
-            let cur_state = mgr_check
+            let new_state = mgr_check
                 .current_managed
                 .borrow()
                 .as_ref()
-                .map(|mf| mf.shader_cache_size.clone())
+                .map(|mf| get_state(mf).clone())
                 .unwrap_or(FeatureState::Inherit);
-            if cur_state != disk_shader_clone {
+            if new_state != disk_state_clone {
                 row_clone.add_css_class("modified-row");
             } else {
                 row_clone.remove_css_class("modified-row");
@@ -1374,15 +1789,14 @@ fn build_shader_cache_row(
             mgr_check.update_dirty_state();
         });
 
-        row.add_prefix(&override_check);
+        suffix_box.append(&check_box);
     }
 
-    row.add_suffix(&overlay);
+    row.add_suffix(&suffix_box);
 
     {
         let row_clone = row.clone();
         let mgr_entry = mgr.clone();
-        let disk_shader_clone = disk_shader;
         entry.connect_changed(move |e| {
             if !e.is_editable() {
                 return;
@@ -1393,15 +1807,11 @@ fn build_shader_cache_row(
                 e.set_text(&digits);
                 return;
             }
-            let state = if digits.is_empty() || digits == "0" {
-                FeatureState::Disabled
-            } else {
-                FeatureState::Enabled(digits)
-            };
+            let state = mib_state_from_str(&digits);
             if let Some(mf) = mgr_entry.current_managed.borrow_mut().as_mut() {
-                mf.shader_cache_size = state.clone();
+                set_state(mf, state.clone());
             }
-            if state != disk_shader_clone {
+            if state != disk_state {
                 row_clone.add_css_class("modified-row");
             } else {
                 row_clone.remove_css_class("modified-row");
@@ -1411,6 +1821,46 @@ fn build_shader_cache_row(
     }
 
     row
+}
+
+fn build_vram_row(
+    mgr: &ManagerWindow,
+    managed: &ManagedFeatures,
+    disk_managed: &ManagedFeatures,
+    global_managed: Option<&ManagedFeatures>,
+    is_global: bool,
+) -> adw::ActionRow {
+    build_mib_override_row(
+        "Reserve VRAM headroom",
+        "0",
+        mgr,
+        managed,
+        disk_managed,
+        global_managed,
+        is_global,
+        |mf| &mf.reserve_vram,
+        |mf, s| mf.reserve_vram = s,
+    )
+}
+
+fn build_shader_cache_row(
+    mgr: &ManagerWindow,
+    managed: &ManagedFeatures,
+    disk_managed: &ManagedFeatures,
+    global_managed: Option<&ManagedFeatures>,
+    is_global: bool,
+) -> adw::ActionRow {
+    build_mib_override_row(
+        "Shader cache size",
+        "10240",
+        mgr,
+        managed,
+        disk_managed,
+        global_managed,
+        is_global,
+        |mf| &mf.shader_cache_size,
+        |mf, s| mf.shader_cache_size = s,
+    )
 }
 
 fn build_timeout_row(mgr: &ManagerWindow, managed: &ManagedFeatures, disk_managed: &ManagedFeatures) -> adw::ActionRow {
@@ -1487,34 +1937,87 @@ fn build_timeout_row(mgr: &ManagerWindow, managed: &ManagedFeatures, disk_manage
     row
 }
 
+fn create_dlss_bool_dropdown(
+    is_global: bool,
+    selected: Option<bool>,
+    global_val: bool,
+) -> (gtk4::DropDown, Rc<Vec<Option<bool>>>) {
+    let (labels, values): (Vec<String>, Vec<Option<bool>>) = if is_global {
+        vec!["Off".to_string(), "On".to_string()]
+            .into_iter()
+            .zip([None, Some(true)])
+            .unzip()
+    } else {
+        let global_label = format!("Global ({})", if global_val { "On" } else { "Off" });
+        vec![global_label, "Off".to_string(), "On".to_string()]
+            .into_iter()
+            .zip([None, Some(false), Some(true)])
+            .unzip()
+    };
+
+    let sel_idx = if is_global {
+        usize::from(selected == Some(true))
+    } else {
+        match selected {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        }
+    };
+
+    let strs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+    let string_list = gtk4::StringList::new(&strs);
+    let dropdown = gtk4::DropDown::builder()
+        .model(&string_list)
+        .selected(sel_idx as u32)
+        .valign(gtk4::Align::Center)
+        .build();
+
+    (dropdown, Rc::new(values))
+}
+
 fn create_preset_dropdown(
     presets: &'static [crate::config::DlssPresetOption],
-    selected_key: &str,
-    extra_custom_key: Option<&str>,
-) -> (gtk4::DropDown, Rc<Vec<String>>) {
-    let mut keys: Vec<String> = presets.iter().map(|p| p.key.to_string()).collect();
-    let mut strings: Vec<String> = presets.iter().map(|p| format!("{}|||{}", p.title, p.note)).collect();
+    selected_key: Option<&str>,
+    global_opt: Option<&str>,
+) -> (gtk4::DropDown, Rc<Vec<Option<String>>>) {
+    let mut keys: Vec<Option<String>> = Vec::new();
+    let mut strings: Vec<String> = Vec::new();
 
-    let mut selected_idx = presets.iter().position(|p| p.key == selected_key);
-    if selected_idx.is_none() && !selected_key.is_empty() {
-        keys.push(selected_key.to_string());
-        strings.push(format!("{}|||Custom value", selected_key));
-        selected_idx = Some(keys.len() - 1);
+    if let Some(g_key) = global_opt {
+        let g_title = presets
+            .iter()
+            .find(|p| p.key == g_key)
+            .map(|p| p.title)
+            .unwrap_or(if g_key.is_empty() { "Default" } else { g_key });
+        keys.push(None);
+        strings.push(format!("Global ({})|||Inherit global configuration", g_title));
     }
 
-    if let Some(extra) = extra_custom_key {
-        if !extra.is_empty() && !keys.iter().any(|k| k == extra) {
-            keys.push(extra.to_string());
-            strings.push(format!("{}|||Custom value", extra));
+    for p in presets {
+        keys.push(Some(p.key.to_string()));
+        strings.push(format!("{}|||{}", p.title, p.note));
+    }
+
+    let selected_idx = match selected_key {
+        None => 0,
+        Some(sk) => {
+            if let Some(pos) = keys.iter().position(|k| k.as_deref() == Some(sk)) {
+                pos
+            } else {
+                keys.push(Some(sk.to_string()));
+                strings.push(format!("{}|||Custom value", sk));
+                keys.len() - 1
+            }
         }
-    }
+    };
 
     let str_slices: Vec<&str> = strings.iter().map(|s| s.as_str()).collect();
     let string_list = gtk4::StringList::new(&str_slices);
 
     let dropdown = gtk4::DropDown::builder()
         .model(&string_list)
-        .selected(selected_idx.unwrap_or(0) as u32)
+        .selected(selected_idx as u32)
         .valign(gtk4::Align::Center)
         .build();
 
@@ -1594,56 +2097,35 @@ fn build_dlss_row(
     global_managed: Option<&ManagedFeatures>,
     is_global: bool,
 ) -> adw::ExpanderRow {
-    let is_overridden = is_global || managed.dlss.is_some();
     let disk_dlss = disk_managed.dlss.clone();
 
     let default_dlss = crate::config::DlssSettings::default();
     let global_dlss = global_managed.and_then(|gm| gm.dlss.as_ref()).unwrap_or(&default_dlss);
-
-    let effective_dlss = if is_overridden {
-        managed.dlss.as_ref().unwrap_or(global_dlss).clone()
-    } else {
-        global_dlss.clone()
-    };
+    let initial_dlss = managed.dlss.as_ref().unwrap_or(&default_dlss);
 
     let expander = adw::ExpanderRow::builder().title("DLSS overrides").build();
 
-    if managed.dlss != disk_managed.dlss {
-        expander.add_css_class("modified-row");
-    }
-
-    let is_editable = is_global || is_overridden;
-
     // 1. DLSS Upgrade
     let upgrade_row = adw::ActionRow::builder().title("DLSS upgrade").build();
-    let upgrade_switch = gtk4::Switch::builder()
-        .active(effective_dlss.upgrade)
-        .valign(gtk4::Align::Center)
-        .sensitive(is_editable)
-        .build();
-    upgrade_row.add_suffix(&upgrade_switch);
+    let (upgrade_dd, upgrade_vals) =
+        create_dlss_bool_dropdown(is_global, initial_dlss.upgrade, global_dlss.upgrade == Some(true));
+    upgrade_row.add_suffix(&upgrade_dd);
     expander.add_row(&upgrade_row);
 
     // 2. DLSS Indicator
     let indicator_row = adw::ActionRow::builder().title("DLSS indicator").build();
-    let indicator_switch = gtk4::Switch::builder()
-        .active(effective_dlss.indicator)
-        .valign(gtk4::Align::Center)
-        .sensitive(is_editable)
-        .build();
-    indicator_row.add_suffix(&indicator_switch);
+    let (indicator_dd, indicator_vals) =
+        create_dlss_bool_dropdown(is_global, initial_dlss.indicator, global_dlss.indicator == Some(true));
+    indicator_row.add_suffix(&indicator_dd);
     expander.add_row(&indicator_row);
 
     // 3. Super resolution model
     let sr_row = adw::ActionRow::builder().title("Super resolution model").build();
     let (sr_dropdown, sr_keys) = create_preset_dropdown(
         crate::config::DLSS_SR_PRESETS,
-        &effective_dlss.super_resolution,
-        global_managed
-            .and_then(|gm| gm.dlss.as_ref())
-            .map(|d| d.super_resolution.as_str()),
+        initial_dlss.super_resolution.as_deref(),
+        (!is_global).then(|| global_dlss.super_resolution.as_deref().unwrap_or("")),
     );
-    sr_dropdown.set_sensitive(is_editable);
     sr_row.add_suffix(&sr_dropdown);
     expander.add_row(&sr_row);
 
@@ -1651,209 +2133,119 @@ fn build_dlss_row(
     let rr_row = adw::ActionRow::builder().title("Ray reconstruction model").build();
     let (rr_dropdown, rr_keys) = create_preset_dropdown(
         crate::config::DLSS_RR_PRESETS,
-        &effective_dlss.ray_reconstruction,
-        global_managed
-            .and_then(|gm| gm.dlss.as_ref())
-            .map(|d| d.ray_reconstruction.as_str()),
+        initial_dlss.ray_reconstruction.as_deref(),
+        (!is_global).then(|| global_dlss.ray_reconstruction.as_deref().unwrap_or("")),
     );
-    rr_dropdown.set_sensitive(is_editable);
     rr_row.add_suffix(&rr_dropdown);
     expander.add_row(&rr_row);
 
     // 5. Frame generation model (only if GPU supports it)
     let has_fg = crate::config::supports_dlss_frame_generation();
-    let (fg_dropdown_opt, fg_keys_opt) = if has_fg {
+    let (fg_row_opt, fg_dropdown_opt, fg_keys_opt) = if has_fg {
         let fg_row = adw::ActionRow::builder().title("Frame generation model").build();
         let (fg_dropdown, fg_keys) = create_preset_dropdown(
             crate::config::DLSS_FG_PRESETS,
-            &effective_dlss.frame_generation,
-            global_managed
-                .and_then(|gm| gm.dlss.as_ref())
-                .map(|d| d.frame_generation.as_str()),
+            initial_dlss.frame_generation.as_deref(),
+            (!is_global).then(|| global_dlss.frame_generation.as_deref().unwrap_or("")),
         );
-        fg_dropdown.set_sensitive(is_editable);
         fg_row.add_suffix(&fg_dropdown);
         expander.add_row(&fg_row);
-        (Some(fg_dropdown), Some(fg_keys))
+        (Some(fg_row), Some(fg_dropdown), Some(fg_keys))
     } else {
-        (None, None)
+        (None, None, None)
     };
+
+    let apply_modified_styles = {
+        let expander = expander.clone();
+        let upgrade_row = upgrade_row.clone();
+        let indicator_row = indicator_row.clone();
+        let sr_row = sr_row.clone();
+        let rr_row = rr_row.clone();
+        let fg_row_opt = fg_row_opt.clone();
+        let disk_norm = disk_dlss.clone().unwrap_or_default();
+        move |cur: &crate::config::DlssSettings| {
+            let toggle = |w: &gtk4::Widget, modified: bool| {
+                if modified {
+                    w.add_css_class("modified-row");
+                } else {
+                    w.remove_css_class("modified-row");
+                }
+            };
+            toggle(expander.upcast_ref(), cur != &disk_norm);
+            toggle(upgrade_row.upcast_ref(), cur.upgrade != disk_norm.upgrade);
+            toggle(indicator_row.upcast_ref(), cur.indicator != disk_norm.indicator);
+            toggle(sr_row.upcast_ref(), cur.super_resolution != disk_norm.super_resolution);
+            toggle(
+                rr_row.upcast_ref(),
+                cur.ray_reconstruction != disk_norm.ray_reconstruction,
+            );
+            if let Some(ref fg_row) = fg_row_opt {
+                toggle(fg_row.upcast_ref(), cur.frame_generation != disk_norm.frame_generation);
+            }
+        }
+    };
+
+    apply_modified_styles(initial_dlss);
 
     let update_state = {
         let mgr = mgr.clone();
-        let expander = expander.clone();
-        let disk_dlss = disk_dlss.clone();
-        let upgrade_switch = upgrade_switch.clone();
-        let indicator_switch = indicator_switch.clone();
+        let upgrade_dd = upgrade_dd.clone();
+        let indicator_dd = indicator_dd.clone();
         let sr_dropdown = sr_dropdown.clone();
         let rr_dropdown = rr_dropdown.clone();
         let fg_dropdown_opt = fg_dropdown_opt.clone();
-        let sr_keys = sr_keys.clone();
-        let rr_keys = rr_keys.clone();
-        let fg_keys_opt = fg_keys_opt.clone();
+        let upgrade_vals = upgrade_vals;
+        let indicator_vals = indicator_vals;
+        let sr_keys = sr_keys;
+        let rr_keys = rr_keys;
+        let fg_keys_opt = fg_keys_opt;
 
         move || {
-            let sr_idx = sr_dropdown.selected() as usize;
-            let sr_key = sr_keys.get(sr_idx).cloned().unwrap_or_default();
-
-            let rr_idx = rr_dropdown.selected() as usize;
-            let rr_key = rr_keys.get(rr_idx).cloned().unwrap_or_default();
-
-            let fg_key = if let (Some(fg_dd), Some(fg_k)) = (&fg_dropdown_opt, &fg_keys_opt) {
-                let fg_idx = fg_dd.selected() as usize;
-                fg_k.get(fg_idx).cloned().unwrap_or_default()
+            let upgrade = upgrade_vals.get(upgrade_dd.selected() as usize).copied().flatten();
+            let indicator = indicator_vals.get(indicator_dd.selected() as usize).copied().flatten();
+            let super_resolution = sr_keys.get(sr_dropdown.selected() as usize).cloned().flatten();
+            let ray_reconstruction = rr_keys.get(rr_dropdown.selected() as usize).cloned().flatten();
+            let frame_generation = if let (Some(fg_dd), Some(fg_k)) = (&fg_dropdown_opt, &fg_keys_opt) {
+                fg_k.get(fg_dd.selected() as usize).cloned().flatten()
             } else {
-                String::new()
+                None
             };
 
             let new_settings = crate::config::DlssSettings {
-                upgrade: upgrade_switch.is_active(),
-                indicator: indicator_switch.is_active(),
-                super_resolution: sr_key,
-                ray_reconstruction: rr_key,
-                frame_generation: fg_key,
+                upgrade,
+                indicator,
+                super_resolution,
+                ray_reconstruction,
+                frame_generation,
             };
 
-            if let Some(mf) = mgr.current_managed.borrow_mut().as_mut() {
-                mf.dlss = Some(new_settings);
-            }
+            apply_modified_styles(&new_settings);
 
-            let cur_dlss = mgr.current_managed.borrow().as_ref().and_then(|mf| mf.dlss.clone());
-            if cur_dlss != disk_dlss {
-                expander.add_css_class("modified-row");
-            } else {
-                expander.remove_css_class("modified-row");
+            if let Some(mf) = mgr.current_managed.borrow_mut().as_mut() {
+                mf.dlss = if !is_global && new_settings.is_empty() {
+                    None
+                } else {
+                    Some(new_settings)
+                };
             }
             mgr.update_dirty_state();
         }
     };
 
-    // Connect signals
+    for dd in [
+        Some(&upgrade_dd),
+        Some(&indicator_dd),
+        Some(&sr_dropdown),
+        Some(&rr_dropdown),
+        fg_dropdown_opt.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
     {
         let update_state = update_state.clone();
-        upgrade_switch.connect_state_set(move |sw, _| {
-            if !sw.is_sensitive() {
-                return glib::Propagation::Proceed;
-            }
-            update_state();
-            glib::Propagation::Proceed
-        });
-    }
-
-    {
-        let update_state = update_state.clone();
-        indicator_switch.connect_state_set(move |sw, _| {
-            if !sw.is_sensitive() {
-                return glib::Propagation::Proceed;
-            }
-            update_state();
-            glib::Propagation::Proceed
-        });
-    }
-
-    {
-        let update_state = update_state.clone();
-        sr_dropdown.connect_selected_notify(move |combo| {
-            if !combo.is_sensitive() {
-                return;
-            }
+        dd.connect_selected_notify(move |_| {
             update_state();
         });
-    }
-
-    {
-        let update_state = update_state.clone();
-        rr_dropdown.connect_selected_notify(move |combo| {
-            if !combo.is_sensitive() {
-                return;
-            }
-            update_state();
-        });
-    }
-
-    if let Some(ref fg_dd) = fg_dropdown_opt {
-        let update_state = update_state.clone();
-        fg_dd.connect_selected_notify(move |combo| {
-            if !combo.is_sensitive() {
-                return;
-            }
-            update_state();
-        });
-    }
-
-    if !is_global {
-        let override_check = gtk4::CheckButton::builder()
-            .active(is_overridden)
-            .valign(gtk4::Align::Center)
-            .tooltip_text("Override global configuration")
-            .build();
-
-        let upgrade_switch_c = upgrade_switch;
-        let indicator_switch_c = indicator_switch;
-        let sr_dropdown_c = sr_dropdown;
-        let rr_dropdown_c = rr_dropdown;
-        let fg_dd_c = fg_dropdown_opt;
-        let sr_keys_c = sr_keys;
-        let rr_keys_c = rr_keys;
-        let fg_keys_c = fg_keys_opt;
-        let update_state_c = update_state;
-        let g_dlss = global_dlss.clone();
-        let mgr_toggle = mgr.clone();
-        let disk_dlss_c = disk_dlss;
-        let expander_c = expander.clone();
-
-        override_check.connect_toggled(move |btn| {
-            let is_active = btn.is_active();
-            upgrade_switch_c.set_sensitive(is_active);
-            indicator_switch_c.set_sensitive(is_active);
-            sr_dropdown_c.set_sensitive(is_active);
-            rr_dropdown_c.set_sensitive(is_active);
-            if let Some(ref fg_dd) = fg_dd_c {
-                fg_dd.set_sensitive(is_active);
-            }
-
-            if is_active {
-                update_state_c();
-            } else {
-                upgrade_switch_c.set_active(g_dlss.upgrade);
-                indicator_switch_c.set_active(g_dlss.indicator);
-
-                let g_sr_idx = sr_keys_c
-                    .iter()
-                    .position(|k| k == &g_dlss.super_resolution)
-                    .unwrap_or(0);
-                sr_dropdown_c.set_selected(g_sr_idx as u32);
-
-                let g_rr_idx = rr_keys_c
-                    .iter()
-                    .position(|k| k == &g_dlss.ray_reconstruction)
-                    .unwrap_or(0);
-                rr_dropdown_c.set_selected(g_rr_idx as u32);
-
-                if let (Some(fg_dd), Some(fg_k)) = (&fg_dd_c, &fg_keys_c) {
-                    let g_fg_idx = fg_k.iter().position(|k| k == &g_dlss.frame_generation).unwrap_or(0);
-                    fg_dd.set_selected(g_fg_idx as u32);
-                }
-
-                if let Some(mf) = mgr_toggle.current_managed.borrow_mut().as_mut() {
-                    mf.dlss = None;
-                }
-
-                let cur_dlss = mgr_toggle
-                    .current_managed
-                    .borrow()
-                    .as_ref()
-                    .and_then(|mf| mf.dlss.clone());
-                if cur_dlss != disk_dlss_c {
-                    expander_c.add_css_class("modified-row");
-                } else {
-                    expander_c.remove_css_class("modified-row");
-                }
-                mgr_toggle.update_dirty_state();
-            }
-        });
-
-        expander.add_prefix(&override_check);
     }
 
     expander
@@ -1909,19 +2301,121 @@ mod tests {
             vec![BuiltinWrapper::GameScope, BuiltinWrapper::DisableSmt]
         );
 
-        // Disabling an inherited global wrapper allows adding it again with custom config.
+        // Disabling an inherited global wrapper keeps it unchecked in the list, not in "+" menu.
         game_mf.mangohud = FeatureState::Disabled;
         game_mf.gamescope = FeatureState::Enabled(String::new());
         assert_eq!(
             remaining_builtin_wrappers(&game_mf, Some(&global_mf), false),
-            vec![BuiltinWrapper::MangoHud, BuiltinWrapper::DisableSmt]
+            vec![BuiltinWrapper::DisableSmt]
         );
 
-        // Once re-added as an override in game config, it is removed from the "+" menu again.
+        // Overriding an inherited global wrapper's config in-place also keeps it out of "+" menu.
         game_mf.mangohud = FeatureState::Enabled("fps,cpu".into());
         assert_eq!(
             remaining_builtin_wrappers(&game_mf, Some(&global_mf), false),
             vec![BuiltinWrapper::DisableSmt]
         );
+    }
+
+    #[test]
+    fn test_build_proton_dropdown_items() {
+        let versions = vec!["proton-cachyos-slr".into(), "GE-Proton9-20".into()];
+        let mut global_mf = ManagedFeatures::extract(&[], true);
+        global_mf.proton_version = Some("GE-Proton9-20".to_string());
+
+        let (g_items, g_idx) = build_proton_dropdown_items(&versions, &global_mf, None, true);
+        assert_eq!(g_items, versions);
+        assert_eq!(g_idx, 1);
+
+        let game_inherit = ManagedFeatures::extract(&[], false);
+        let (inh_items, inh_idx) = build_proton_dropdown_items(&versions, &game_inherit, Some(&global_mf), false);
+        assert_eq!(
+            inh_items,
+            vec!["Global (GE-Proton9-20)", "proton-cachyos-slr", "GE-Proton9-20"]
+        );
+        assert_eq!(inh_idx, 0);
+
+        let mut game_ovr = ManagedFeatures::extract(&[], false);
+        game_ovr.proton_version = Some("proton-cachyos-slr".to_string());
+        let (ovr_items, ovr_idx) = build_proton_dropdown_items(&versions, &game_ovr, Some(&global_mf), false);
+        assert_eq!(ovr_items, inh_items);
+        assert_eq!(ovr_idx, 1);
+    }
+
+    #[test]
+    fn test_compute_game_wrapper_display_order() {
+        let mut global_mf = ManagedFeatures::extract(&[], true);
+        global_mf.gamemode = FeatureState::Disabled;
+        global_mf.add_custom_wrapper("a", "a %command%");
+        global_mf.add_custom_wrapper("b", "b %command%");
+        global_mf.add_custom_wrapper("c", "c %command%");
+
+        let game_entries = vec![
+            crate::config::EnvEntry {
+                enabled: true,
+                key: "NEUTRON_WRAPPERS".into(),
+                value: "-a,+b,d".into(),
+                comment_above: None,
+                is_custom: false,
+            },
+            crate::config::EnvEntry {
+                enabled: true,
+                key: "NEUTRON_WRAPPER_D".into(),
+                value: "d %command%".into(),
+                comment_above: None,
+                is_custom: false,
+            },
+        ];
+        let game_mf = ManagedFeatures::extract(&game_entries, false);
+
+        // Active order is [c, b, d]; disabled inherited `a` is anchored before its global neighbor `b`.
+        assert_eq!(
+            compute_game_wrapper_display_order(Some(&global_mf), &game_mf),
+            vec![
+                WrapperToken::Custom("c".into()),
+                WrapperToken::Custom("a".into()),
+                WrapperToken::Custom("b".into()),
+                WrapperToken::Custom("d".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_builtin_wrapper_command_note() {
+        assert_eq!(BuiltinWrapper::GameMode.command_note(""), "gamemoderun %command%");
+        assert_eq!(BuiltinWrapper::GameMode.command_note("-r"), "gamemoderun -r %command%");
+        assert_eq!(BuiltinWrapper::MangoHud.command_note(""), "mangohud %command%");
+        assert_eq!(
+            BuiltinWrapper::MangoHud.command_note("fps,cpu_temp"),
+            "MANGOHUD_CONFIG=fps,cpu_temp mangohud %command%"
+        );
+        assert_eq!(
+            BuiltinWrapper::GameScope.command_note("-w 2560 -h 1440"),
+            "gamescope -w 2560 -h 1440 -- %command%"
+        );
+        assert!(BuiltinWrapper::GameScope.command_note("").ends_with(" -- %command%"));
+        assert!(BuiltinWrapper::DisableSmt.command_note("").contains("taskset"));
+        assert!(BuiltinWrapper::DisableSmt.command_note("").ends_with("%command%"));
+    }
+
+    #[test]
+    fn test_mib_global_resolution_and_state_conversion() {
+        let mut gm = ManagedFeatures::extract(&[], true);
+        gm.reserve_vram = FeatureState::Enabled("512".into());
+        gm.shader_cache_size = FeatureState::Disabled;
+
+        assert_eq!(resolve_mib_global_value(Some(&gm), |mf| &mf.reserve_vram, "0"), "512");
+        assert_eq!(
+            resolve_mib_global_value(Some(&gm), |mf| &mf.shader_cache_size, "10240"),
+            "0"
+        );
+        assert_eq!(
+            resolve_mib_global_value(None, |mf| &mf.shader_cache_size, "10240"),
+            "10240"
+        );
+
+        assert_eq!(mib_state_from_str("0"), FeatureState::Disabled);
+        assert_eq!(mib_state_from_str(""), FeatureState::Disabled);
+        assert_eq!(mib_state_from_str("10240"), FeatureState::Enabled("10240".into()));
     }
 }
