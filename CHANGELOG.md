@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 via [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [2.0.0](https://github.com/romulof/neutron/compare/v1.0.0...v2.0.0) (2026-12-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* Wrapper persistence now uses NEUTRON_WRAPPERS and NEUTRON_WRAPPER_<NAME> instead of NEUTRON_WRAPPER_ORDER, MANGOHUD, NEUTRON_USE_GAMEMODE, NEUTRON_USE_GAMESCOPE, NEUTRON_DISABLE_SMT, and NEUTRON_CUSTOM_WRAPPER_*.
+
+### Features
+
+* **install:** add one-liner installer script and latest release tag automation ([1188853](https://github.com/romulof/neutron/commit/11888537e399d379f49711136fc25da07c105378))
+* **manager:** show all effective envvars in table, support overrides, and wrap mangohud ([d1a1508](https://github.com/romulof/neutron/commit/d1a1508822285ee51f08115cbeaea325f73a8dc0))
+* unify wrapper config format and game override UX ([8768f48](https://github.com/romulof/neutron/commit/8768f4885051f42d358431099c2721b2624d53df))
+* **wrappers:** overhaul wrapper management, ordering, and override UI ([da43e73](https://github.com/romulof/neutron/commit/da43e73bce13c8e3e6a79cb9784fd96b2bb3b7c7))
+
 ## [1.0.0] - 2026-11-22
 
 ### Features
