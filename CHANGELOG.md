@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 via [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [2.1.0](https://github.com/romulof/neutron/compare/v2.0.0...v2.1.0) (2026-12-02)
+
+
+### Features
+
+* **dlss:** support NGX updater, Streamline upgrade, and MFG ([db74aad](https://github.com/romulof/neutron/commit/db74aadd73c6a904e6e95d26f12e5efd68c4070b)), closes [#4](https://github.com/romulof/neutron/issues/4)
+
 ## [2.0.0](https://github.com/romulof/neutron/compare/v1.0.0...v2.0.0) (2026-12-02)
 
 
