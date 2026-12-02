@@ -967,16 +967,101 @@ pub fn get_physical_cpu_cores_arg() -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WrapperToken {
+    GameMode,
+    MangoHud,
+    GameScope,
+    DisableSmt,
+    Custom(usize),
+}
+
+impl WrapperToken {
+    pub fn as_str(&self) -> String {
+        match self {
+            WrapperToken::GameMode => "gamemode".to_string(),
+            WrapperToken::MangoHud => "mangohud".to_string(),
+            WrapperToken::GameScope => "gamescope".to_string(),
+            WrapperToken::DisableSmt => "disable_smt".to_string(),
+            WrapperToken::Custom(i) => format!("custom:{}", i),
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let t = s.trim();
+        match t {
+            "gamemode" => Some(WrapperToken::GameMode),
+            "mangohud" => Some(WrapperToken::MangoHud),
+            "gamescope" => Some(WrapperToken::GameScope),
+            "disable_smt" => Some(WrapperToken::DisableSmt),
+            _ => t
+                .strip_prefix("custom:")
+                .and_then(|n| n.parse::<usize>().ok())
+                .map(WrapperToken::Custom),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedFeatures {
     pub proton_version: Option<String>,
     pub gamemode: FeatureState,
     pub gamescope: FeatureState,
     pub mangohud: FeatureState,
     pub disable_smt: FeatureState,
+    pub custom_wrappers: Vec<String>,
+    pub disabled_custom_wrappers: Vec<String>,
+    pub wrapper_order: Vec<WrapperToken>,
     pub reserve_vram: FeatureState,
     pub shader_cache_size: FeatureState,
     pub launcher_timeout: Option<String>,
     pub dlss: Option<DlssSettings>,
+}
+
+fn extract_indexed_values(entries: &[EnvEntry], prefix: &str) -> Vec<String> {
+    let mut indexed: Vec<(usize, String)> = entries
+        .iter()
+        .filter(|e| !e.is_custom && e.enabled)
+        .filter_map(|e| {
+            let suffix = e.key.strip_prefix(prefix)?;
+            let idx = suffix.parse::<usize>().ok()?;
+            let val = e.value.trim();
+            if val.is_empty() {
+                None
+            } else {
+                Some((idx, val.to_string()))
+            }
+        })
+        .collect();
+    indexed.sort_by_key(|(idx, _)| *idx);
+    indexed.into_iter().map(|(_, v)| v).collect()
+}
+
+pub fn compute_effective_custom_wrappers(
+    global_mf: Option<&ManagedFeatures>,
+    game_mf: Option<&ManagedFeatures>,
+) -> Vec<String> {
+    let disabled: Vec<&str> = game_mf
+        .map(|g| g.disabled_custom_wrappers.iter().map(|s| s.trim()).collect())
+        .unwrap_or_default();
+
+    let mut wrappers = Vec::new();
+    if let Some(gm) = global_mf {
+        for w in &gm.custom_wrappers {
+            let trimmed = w.trim();
+            if !trimmed.is_empty() && !disabled.contains(&trimmed) {
+                wrappers.push(trimmed.to_string());
+            }
+        }
+    }
+    if let Some(gm) = game_mf {
+        for w in &gm.custom_wrappers {
+            let trimmed = w.trim();
+            if !trimmed.is_empty() {
+                wrappers.push(trimmed.to_string());
+            }
+        }
+    }
+    wrappers
 }
 
 impl ManagedFeatures {
@@ -989,6 +1074,13 @@ impl ManagedFeatures {
                 .map(|e| e.value.clone())
         };
 
+        let wrapper_order_raw = get("NEUTRON_WRAPPER_ORDER");
+        let has_wrapper_order = wrapper_order_raw.is_some();
+        let wrapper_order: Vec<WrapperToken> = wrapper_order_raw
+            .as_deref()
+            .map(|raw| raw.split(',').filter_map(WrapperToken::parse).collect())
+            .unwrap_or_default();
+
         let proton_version = get("NEUTRON_USE_PROTON").or_else(|| get("PROTON_VERSION")).or_else(|| {
             if is_global {
                 Some("proton-cachyos-slr".to_string())
@@ -997,73 +1089,124 @@ impl ManagedFeatures {
             }
         });
 
-        let gamemode = if let Some(v) = get("NEUTRON_USE_GAMEMODE")
-            .or_else(|| get("NEUTRON_GAMEMODE"))
-            .or_else(|| get("GAMEMODERUN"))
-        {
-            if v == "0" {
+        let gamemode = {
+            let v = get("NEUTRON_USE_GAMEMODE")
+                .or_else(|| get("NEUTRON_GAMEMODE"))
+                .or_else(|| get("GAMEMODERUN"));
+            if v.as_deref() == Some("0") {
                 FeatureState::Disabled
-            } else if v == "1" || v.is_empty() {
+            } else if has_wrapper_order {
+                if wrapper_order.contains(&WrapperToken::GameMode) {
+                    let args = match v {
+                        Some(s) if s != "1" && !s.trim().is_empty() => s,
+                        _ => String::new(),
+                    };
+                    FeatureState::Enabled(args)
+                } else if is_global {
+                    FeatureState::Disabled
+                } else {
+                    FeatureState::Inherit
+                }
+            } else if let Some(v) = v {
+                if v == "1" || v.is_empty() {
+                    FeatureState::Enabled("".to_string())
+                } else {
+                    FeatureState::Enabled(v)
+                }
+            } else if is_global {
                 FeatureState::Enabled("".to_string())
             } else {
-                FeatureState::Enabled(v)
+                FeatureState::Inherit
             }
-        } else if is_global {
-            FeatureState::Enabled("".to_string())
-        } else {
-            FeatureState::Inherit
         };
 
-        let gamescope = if let Some(v) = get("NEUTRON_USE_GAMESCOPE").or_else(|| get("NEUTRON_GAMESCOPE")) {
-            if v == "0" {
+        let gamescope = {
+            let v = get("NEUTRON_USE_GAMESCOPE").or_else(|| get("NEUTRON_GAMESCOPE"));
+            if v.as_deref() == Some("0") {
                 FeatureState::Disabled
-            } else if v == "1" || v.is_empty() {
-                FeatureState::Enabled("".to_string())
+            } else if has_wrapper_order {
+                if wrapper_order.contains(&WrapperToken::GameScope) {
+                    let args = match v {
+                        Some(s) if s != "1" && !s.trim().is_empty() => s,
+                        _ => String::new(),
+                    };
+                    FeatureState::Enabled(args)
+                } else if is_global {
+                    FeatureState::Disabled
+                } else {
+                    FeatureState::Inherit
+                }
+            } else if let Some(v) = v {
+                if v == "1" || v.is_empty() {
+                    FeatureState::Enabled("".to_string())
+                } else {
+                    FeatureState::Enabled(v)
+                }
+            } else if is_global {
+                FeatureState::Disabled
             } else {
-                FeatureState::Enabled(v)
+                FeatureState::Inherit
             }
-        } else if is_global {
-            FeatureState::Disabled
-        } else {
-            FeatureState::Inherit
         };
 
-        let mangohud = if let Some(v) = get("MANGOHUD") {
-            if v == "0" {
+        let mangohud = {
+            let v = get("MANGOHUD");
+            let cfg = get("MANGOHUD_CONFIG").unwrap_or_default();
+            if v.as_deref() == Some("0") {
                 FeatureState::Disabled
-            } else {
-                let cfg = get("MANGOHUD_CONFIG").unwrap_or_default();
+            } else if has_wrapper_order {
+                if wrapper_order.contains(&WrapperToken::MangoHud) {
+                    FeatureState::Enabled(cfg)
+                } else if is_global {
+                    FeatureState::Disabled
+                } else {
+                    FeatureState::Inherit
+                }
+            } else if v.is_some() {
                 FeatureState::Enabled(cfg)
+            } else if is_global {
+                FeatureState::Disabled
+            } else {
+                FeatureState::Inherit
             }
-        } else if is_global {
-            FeatureState::Disabled
-        } else {
-            FeatureState::Inherit
         };
 
-        let disable_smt = if let Some(v) = get("NEUTRON_DISABLE_SMT") {
-            if v == "0" {
+        let disable_smt = {
+            let v_disable = get("NEUTRON_DISABLE_SMT");
+            if v_disable.as_deref() == Some("0") {
+                FeatureState::Disabled
+            } else if has_wrapper_order {
+                if wrapper_order.contains(&WrapperToken::DisableSmt) {
+                    FeatureState::Enabled(String::new())
+                } else if is_global {
+                    FeatureState::Disabled
+                } else {
+                    FeatureState::Inherit
+                }
+            } else if let Some(v) = v_disable {
+                if v == "0" {
+                    FeatureState::Disabled
+                } else {
+                    FeatureState::Enabled(String::new())
+                }
+            } else if let Some(v) = get("NEUTRON_SMT") {
+                if v == "0" {
+                    FeatureState::Enabled(String::new())
+                } else {
+                    FeatureState::Disabled
+                }
+            } else if let Some(v) = get("WINE_CPU_TOPOLOGY") {
+                let trimmed = v.trim();
+                if trimmed.is_empty() || trimmed == "0" {
+                    FeatureState::Disabled
+                } else {
+                    FeatureState::Enabled(String::new())
+                }
+            } else if is_global {
                 FeatureState::Disabled
             } else {
-                FeatureState::Enabled(String::new())
+                FeatureState::Inherit
             }
-        } else if let Some(v) = get("NEUTRON_SMT") {
-            if v == "0" {
-                FeatureState::Enabled(String::new())
-            } else {
-                FeatureState::Disabled
-            }
-        } else if let Some(v) = get("WINE_CPU_TOPOLOGY") {
-            let trimmed = v.trim();
-            if trimmed.is_empty() || trimmed == "0" {
-                FeatureState::Disabled
-            } else {
-                FeatureState::Enabled(String::new())
-            }
-        } else if is_global {
-            FeatureState::Disabled
-        } else {
-            FeatureState::Inherit
         };
 
         let reserve_vram = if let Some(v) = get("NEUTRON_RESERVE_VRAM") {
@@ -1160,17 +1303,115 @@ impl ManagedFeatures {
             None
         };
 
+        let custom_wrappers = extract_indexed_values(entries, "NEUTRON_CUSTOM_WRAPPER_");
+        let disabled_custom_wrappers = if !is_global {
+            extract_indexed_values(entries, "NEUTRON_DISABLED_WRAPPER_")
+        } else {
+            Vec::new()
+        };
+
         ManagedFeatures {
             proton_version,
             gamemode,
             gamescope,
             mangohud,
             disable_smt,
+            custom_wrappers,
+            disabled_custom_wrappers,
+            wrapper_order,
             reserve_vram,
             shader_cache_size,
             launcher_timeout,
             dlss,
         }
+    }
+
+    pub fn is_token_active(&self, token: &WrapperToken) -> bool {
+        match token {
+            WrapperToken::GameMode => self.gamemode.is_enabled(),
+            WrapperToken::MangoHud => self.mangohud.is_enabled(),
+            WrapperToken::GameScope => self.gamescope.is_enabled(),
+            WrapperToken::DisableSmt => self.disable_smt.is_enabled(),
+            WrapperToken::Custom(i) => *i < self.custom_wrappers.len(),
+        }
+    }
+
+    pub fn default_wrapper_order(&self) -> Vec<WrapperToken> {
+        let mut out = Vec::new();
+        for tok in [
+            WrapperToken::GameMode,
+            WrapperToken::MangoHud,
+            WrapperToken::GameScope,
+            WrapperToken::DisableSmt,
+        ] {
+            if self.is_token_active(&tok) {
+                out.push(tok);
+            }
+        }
+        for i in 0..self.custom_wrappers.len() {
+            out.push(WrapperToken::Custom(i));
+        }
+        out
+    }
+
+    pub fn normalized_wrapper_order(&self) -> Vec<WrapperToken> {
+        let mut out = Vec::new();
+        for tok in &self.wrapper_order {
+            if self.is_token_active(tok) && !out.contains(tok) {
+                out.push(tok.clone());
+            }
+        }
+        for tok in self.default_wrapper_order() {
+            if !out.contains(&tok) {
+                out.push(tok);
+            }
+        }
+        out
+    }
+
+    pub fn move_wrapper(&mut self, from: &WrapperToken, to: &WrapperToken) {
+        if from == to {
+            return;
+        }
+        let mut order = self.normalized_wrapper_order();
+        let Some(from_idx) = order.iter().position(|t| t == from) else {
+            return;
+        };
+        let Some(to_idx) = order.iter().position(|t| t == to) else {
+            return;
+        };
+        let item = order.remove(from_idx);
+        order.insert(to_idx, item);
+        self.wrapper_order = order;
+    }
+
+    pub fn add_custom_wrapper(&mut self) -> usize {
+        self.custom_wrappers.push(String::new());
+        let idx = self.custom_wrappers.len() - 1;
+        if !self.wrapper_order.is_empty() {
+            let mut order = self.normalized_wrapper_order();
+            if !order.contains(&WrapperToken::Custom(idx)) {
+                order.push(WrapperToken::Custom(idx));
+            }
+            self.wrapper_order = order;
+        }
+        idx
+    }
+
+    pub fn remove_custom_wrapper(&mut self, idx: usize) {
+        if idx >= self.custom_wrappers.len() {
+            return;
+        }
+        self.custom_wrappers.remove(idx);
+        let mut new_order = Vec::new();
+        for tok in &self.wrapper_order {
+            match tok {
+                WrapperToken::Custom(i) if *i == idx => {}
+                WrapperToken::Custom(i) if *i > idx => new_order.push(WrapperToken::Custom(i - 1)),
+                other => new_order.push(other.clone()),
+            }
+        }
+        self.wrapper_order = new_order;
     }
 
     pub fn is_managed_key(key: &str) -> bool {
@@ -1391,11 +1632,15 @@ impl ManagedFeatures {
         match &self.gamemode {
             FeatureState::Inherit => {}
             FeatureState::Disabled => {
-                upsert(entries, "NEUTRON_USE_GAMEMODE", "0");
+                if !is_global {
+                    upsert(entries, "NEUTRON_USE_GAMEMODE", "0");
+                }
             }
             FeatureState::Enabled(args) => {
-                let val = if args.trim().is_empty() { "1" } else { args.trim() };
-                upsert(entries, "NEUTRON_USE_GAMEMODE", val);
+                let val = args.trim();
+                if !val.is_empty() {
+                    upsert(entries, "NEUTRON_USE_GAMEMODE", val);
+                }
             }
         }
 
@@ -1404,11 +1649,15 @@ impl ManagedFeatures {
         match &self.gamescope {
             FeatureState::Inherit => {}
             FeatureState::Disabled => {
-                upsert(entries, "NEUTRON_USE_GAMESCOPE", "0");
+                if !is_global {
+                    upsert(entries, "NEUTRON_USE_GAMESCOPE", "0");
+                }
             }
             FeatureState::Enabled(args) => {
-                let val = if args.trim().is_empty() { "1" } else { args.trim() };
-                upsert(entries, "NEUTRON_USE_GAMESCOPE", val);
+                let val = args.trim();
+                if !val.is_empty() {
+                    upsert(entries, "NEUTRON_USE_GAMESCOPE", val);
+                }
             }
         }
 
@@ -1417,10 +1666,11 @@ impl ManagedFeatures {
         match &self.mangohud {
             FeatureState::Inherit => {}
             FeatureState::Disabled => {
-                upsert(entries, "MANGOHUD", "0");
+                if !is_global {
+                    upsert(entries, "MANGOHUD", "0");
+                }
             }
             FeatureState::Enabled(cfg) => {
-                upsert(entries, "MANGOHUD", "1");
                 if !cfg.trim().is_empty() {
                     upsert(entries, "MANGOHUD_CONFIG", cfg.trim());
                 }
@@ -1432,11 +1682,62 @@ impl ManagedFeatures {
         match &self.disable_smt {
             FeatureState::Inherit => {}
             FeatureState::Disabled => {
-                upsert(entries, "NEUTRON_DISABLE_SMT", "0");
+                if !is_global {
+                    upsert(entries, "NEUTRON_DISABLE_SMT", "0");
+                }
             }
-            FeatureState::Enabled(_) => {
-                upsert(entries, "NEUTRON_DISABLE_SMT", "1");
+            FeatureState::Enabled(_) => {}
+        }
+
+        // Custom wrappers, disabled inherited custom wrappers & wrapper order
+        entries.retain(|e| {
+            e.is_custom
+                || (!e.key.starts_with("NEUTRON_CUSTOM_WRAPPER_")
+                    && !e.key.starts_with("NEUTRON_DISABLED_WRAPPER_")
+                    && e.key != "NEUTRON_WRAPPER_ORDER")
+        });
+        let mut custom_index_map: Vec<Option<usize>> = Vec::with_capacity(self.custom_wrappers.len());
+        let mut next_custom_idx = 0usize;
+        for w in &self.custom_wrappers {
+            let trimmed = w.trim();
+            if trimmed.is_empty() {
+                custom_index_map.push(None);
+            } else {
+                upsert(
+                    entries,
+                    &format!("NEUTRON_CUSTOM_WRAPPER_{}", next_custom_idx + 1),
+                    trimmed,
+                );
+                custom_index_map.push(Some(next_custom_idx));
+                next_custom_idx += 1;
             }
+        }
+        if !is_global {
+            for (idx, w) in self
+                .disabled_custom_wrappers
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .enumerate()
+            {
+                upsert(entries, &format!("NEUTRON_DISABLED_WRAPPER_{}", idx + 1), w);
+            }
+        }
+        let remapped_order: Vec<WrapperToken> = self
+            .normalized_wrapper_order()
+            .into_iter()
+            .filter_map(|tok| match tok {
+                WrapperToken::Custom(i) => custom_index_map.get(i).and_then(|m| *m).map(WrapperToken::Custom),
+                other => Some(other),
+            })
+            .collect();
+        if !remapped_order.is_empty() || is_global {
+            let serialized = remapped_order
+                .iter()
+                .map(WrapperToken::as_str)
+                .collect::<Vec<_>>()
+                .join(",");
+            upsert(entries, "NEUTRON_WRAPPER_ORDER", &serialized);
         }
 
         // 4. Reserve VRAM
@@ -1766,7 +2067,7 @@ impl GameConfig {
         let format_env_line = |key: &str, val: &str| -> String {
             if val.is_empty() {
                 format!("{}=\"\"\n", key)
-            } else if val.contains(' ') || val.contains('\t') || val.contains('=') {
+            } else if val.contains(' ') || val.contains('\t') || val.contains('=') || val.contains('#') {
                 if !val.contains('"') {
                     format!("{}=\"{}\"\n", key, val)
                 } else if !val.contains('\'') {
@@ -1809,6 +2110,26 @@ impl GameConfig {
         }
         if let Some(v) = get_val(&["NEUTRON_DISABLE_SMT", "NEUTRON_SMT"]) {
             neutron_lines.push(format_env_line("NEUTRON_DISABLE_SMT", &v));
+        }
+        for val in extract_indexed_values(&self.entries, "NEUTRON_CUSTOM_WRAPPER_") {
+            // Re-emit sequentially in case entries were manually edited
+            let idx = neutron_lines
+                .iter()
+                .filter(|l| l.starts_with("NEUTRON_CUSTOM_WRAPPER_"))
+                .count()
+                + 1;
+            neutron_lines.push(format_env_line(&format!("NEUTRON_CUSTOM_WRAPPER_{}", idx), &val));
+        }
+        for val in extract_indexed_values(&self.entries, "NEUTRON_DISABLED_WRAPPER_") {
+            let idx = neutron_lines
+                .iter()
+                .filter(|l| l.starts_with("NEUTRON_DISABLED_WRAPPER_"))
+                .count()
+                + 1;
+            neutron_lines.push(format_env_line(&format!("NEUTRON_DISABLED_WRAPPER_{}", idx), &val));
+        }
+        if let Some(v) = get_val(&["NEUTRON_WRAPPER_ORDER"]) {
+            neutron_lines.push(format_env_line("NEUTRON_WRAPPER_ORDER", &v));
         }
         if !neutron_lines.is_empty() {
             sections.push(("Neutron configs".to_string(), neutron_lines));
@@ -2358,8 +2679,28 @@ mod tests {
         assert_eq!(re_extracted.shader_cache_size, FeatureState::Disabled);
         assert_eq!(re_extracted.launcher_timeout, Some("5".into()));
 
-        assert!(entries.iter().any(|e| e.key == "NEUTRON_DISABLE_SMT" && e.value == "1"));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.key == "NEUTRON_WRAPPER_ORDER" && e.value == "gamemode,gamescope,disable_smt")
+        );
+        assert!(!entries.iter().any(|e| e.key == "NEUTRON_DISABLE_SMT"));
+        assert!(!entries.iter().any(|e| e.key == "NEUTRON_USE_GAMEMODE"));
         assert!(entries.iter().any(|e| e.key == "DXVK_HDR" && e.value == "1"));
+
+        // Global with all wrappers removed writes empty NEUTRON_WRAPPER_ORDER="" so gamemode stays disabled on reload.
+        mf.gamemode = FeatureState::Disabled;
+        mf.gamescope = FeatureState::Disabled;
+        mf.disable_smt = FeatureState::Disabled;
+        mf.wrapper_order.clear();
+        mf.apply_to_entries(&mut entries, true);
+        let reloaded_none = ManagedFeatures::extract(&entries, true);
+        assert_eq!(reloaded_none.gamemode, FeatureState::Disabled);
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.key == "NEUTRON_WRAPPER_ORDER" && e.value.is_empty())
+        );
     }
 
     #[test]
@@ -2924,5 +3265,103 @@ ENABLED_VAR=1
         assert!(effective.contains(&("MANGOHUD_CONFIG".into(), "cpu_temp".into())));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_custom_wrappers_roundtrip_and_effective_resolution() {
+        let temp_dir = std::env::temp_dir().join(format!("neutron_custom_wrappers_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let mut global_mf = ManagedFeatures::extract(&[], true);
+        global_mf.custom_wrappers = vec![
+            "prime-run %command%".into(),
+            "obs-gamecapture %command%".into(),
+            "  ".into(),
+        ];
+        let mut global_entries = Vec::new();
+        global_mf.apply_to_entries(&mut global_entries, true);
+        let global_cfg = GameConfig {
+            id: "global".into(),
+            title: "Global".into(),
+            path: temp_dir.join("global.env"),
+            icon_path: None,
+            entries: global_entries,
+        };
+        global_cfg.save().unwrap();
+
+        let mut game_mf = ManagedFeatures::extract(&[], false);
+        game_mf.disabled_custom_wrappers = vec!["prime-run %command%".into()];
+        game_mf.custom_wrappers = vec!["strace -f %command%".into()];
+        let mut game_entries = Vec::new();
+        game_mf.apply_to_entries(&mut game_entries, false);
+        let game_cfg = GameConfig {
+            id: "12345".into(),
+            title: "Test".into(),
+            path: temp_dir.join("12345.env"),
+            icon_path: None,
+            entries: game_entries,
+        };
+        game_cfg.save().unwrap();
+
+        let reloaded_global = GameConfig::load_from_file(&global_cfg.path).unwrap();
+        let reloaded_game = GameConfig::load_from_file(&game_cfg.path).unwrap();
+        let g_mf = ManagedFeatures::extract(&reloaded_global.entries, true);
+        let gm_mf = ManagedFeatures::extract(&reloaded_game.entries, false);
+
+        assert_eq!(
+            g_mf.custom_wrappers,
+            vec!["prime-run %command%", "obs-gamecapture %command%"]
+        );
+        assert_eq!(gm_mf.disabled_custom_wrappers, vec!["prime-run %command%"]);
+        assert_eq!(gm_mf.custom_wrappers, vec!["strace -f %command%"]);
+        assert_eq!(
+            compute_effective_custom_wrappers(Some(&g_mf), Some(&gm_mf)),
+            vec!["obs-gamecapture %command%", "strace -f %command%"]
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_wrapper_order_move_remove_and_roundtrip() {
+        let mut mf = ManagedFeatures::extract(&[], true);
+        mf.gamemode = FeatureState::Enabled(String::new());
+        mf.mangohud = FeatureState::Enabled("fps".into());
+        let c0 = mf.add_custom_wrapper();
+        mf.custom_wrappers[c0] = "prime-run %command%".into();
+        let c1 = mf.add_custom_wrapper();
+        mf.custom_wrappers[c1] = "obs-gamecapture %command%".into();
+
+        // Move mangohud before gamemode, and custom:1 before custom:0.
+        mf.move_wrapper(&WrapperToken::MangoHud, &WrapperToken::GameMode);
+        mf.move_wrapper(&WrapperToken::Custom(1), &WrapperToken::Custom(0));
+
+        assert_eq!(
+            mf.normalized_wrapper_order(),
+            vec![
+                WrapperToken::MangoHud,
+                WrapperToken::GameMode,
+                WrapperToken::Custom(1),
+                WrapperToken::Custom(0),
+            ]
+        );
+
+        // Removing Custom(0) should remap Custom(1) -> Custom(0).
+        mf.remove_custom_wrapper(0);
+        assert_eq!(mf.custom_wrappers, vec!["obs-gamecapture %command%"]);
+        assert_eq!(
+            mf.normalized_wrapper_order(),
+            vec![WrapperToken::MangoHud, WrapperToken::GameMode, WrapperToken::Custom(0),]
+        );
+
+        // Persist and reload from entries.
+        let mut entries = Vec::new();
+        mf.apply_to_entries(&mut entries, true);
+        let reloaded = ManagedFeatures::extract(&entries, true);
+        assert_eq!(
+            reloaded.normalized_wrapper_order(),
+            vec![WrapperToken::MangoHud, WrapperToken::GameMode, WrapperToken::Custom(0),]
+        );
     }
 }

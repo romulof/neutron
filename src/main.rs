@@ -41,8 +41,22 @@ fn setup_css() {
         entry.modified-entry {
             border-color: @accent_color;
         }
-        row.modified-row {
-            border-left: 4px solid @accent_color;
+        row.modified-row:not(.expander),
+        row.expander.modified-row row.header,
+        row.expander.modified-row:checked list.nested {
+            box-shadow: inset 4px 0 0 0 @accent_color;
+        }
+        row.drag-hover {
+            box-shadow: inset 0 2px 0 0 @accent_color;
+        }
+        row.modified-row.drag-hover:not(.expander) {
+            box-shadow: inset 4px 0 0 0 @accent_color, inset 0 2px 0 0 @accent_color;
+        }
+        image.drag-handle {
+            opacity: 0.55;
+        }
+        image.drag-handle:hover {
+            opacity: 0.9;
         }
         .game-icon {
             border-radius: 6px;

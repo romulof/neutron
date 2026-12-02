@@ -52,7 +52,36 @@ pub fn is_config_dirty(mgr: &ManagerWindow, idx: usize) -> bool {
     let selected = *mgr.selected_idx.borrow();
     if selected == Some(idx) {
         let current = compute_effective_entries(mgr, idx);
-        !are_entries_equal(&current, disk)
+        let is_global = mgr.configs.borrow().get(idx).is_some_and(|c| c.id == "global");
+        let has_legacy_wrapper_keys = !disk.is_empty()
+            && !disk
+                .iter()
+                .any(|e| !e.is_custom && e.enabled && e.key == "NEUTRON_WRAPPER_ORDER")
+            && disk.iter().any(|e| {
+                !e.is_custom
+                    && matches!(
+                        e.key.as_str(),
+                        "NEUTRON_USE_GAMEMODE"
+                            | "NEUTRON_GAMEMODE"
+                            | "GAMEMODERUN"
+                            | "NEUTRON_USE_GAMESCOPE"
+                            | "NEUTRON_GAMESCOPE"
+                            | "MANGOHUD"
+                            | "MANGOHUD_CONFIG"
+                            | "NEUTRON_DISABLE_SMT"
+                            | "NEUTRON_SMT"
+                            | "WINE_CPU_TOPOLOGY"
+                            | "NEUTRON_CUSTOM_WRAPPER_1"
+                    )
+            });
+        if has_legacy_wrapper_keys {
+            let mut norm_disk = disk.to_vec();
+            let disk_mf = crate::config::ManagedFeatures::extract(disk, is_global);
+            disk_mf.apply_to_entries(&mut norm_disk, is_global);
+            !are_entries_equal(&current, &norm_disk)
+        } else {
+            !are_entries_equal(&current, disk)
+        }
     } else {
         let configs = mgr.configs.borrow();
         if idx >= configs.len() {
@@ -262,7 +291,7 @@ mod tests {
         assert!(
             with_custom_override
                 .iter()
-                .any(|e| !e.is_custom && e.key == "NEUTRON_USE_GAMEMODE" && e.value == "1")
+                .any(|e| !e.is_custom && e.key == "NEUTRON_WRAPPER_ORDER" && e.value == "gamemode")
         );
     }
 
