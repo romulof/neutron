@@ -84,17 +84,17 @@ curl -fsSL https://raw.githubusercontent.com/romulof/neutron/latest/scripts/inst
 
 #### Prebuilt `pacman` Package
 
-Download `neutron-<version>-1-x86_64.pkg.tar.zst` (or `neutron-x86_64.pkg.tar.zst`) from [GitHub Releases](https://github.com/romulof/neutron/releases) and install it with `pacman`:
+Download `proton-neutron-<version>-1-x86_64.pkg.tar.zst` (or `proton-neutron-x86_64.pkg.tar.zst`) from [GitHub Releases](https://github.com/romulof/neutron/releases) and install it with `pacman`:
 
 ```bash
-sudo pacman -U neutron-*-x86_64.pkg.tar.zst
+sudo pacman -U proton-neutron-*-x86_64.pkg.tar.zst
 ```
 
 You can also build and install directly from source via [packaging/arch/PKGBUILD](packaging/arch/PKGBUILD) (`makepkg -si`).
 
 #### AUR (*Pending*)
 
-> **Note:** `neutron-bin` and `neutron-git` are not yet published on the AUR while new AUR registrations are closed (tracked in [#1](https://github.com/romulof/neutron/issues/1)). The `neutron` package name is reserved for future official Arch Linux repository packaging. Once published to AUR, they will be installable via `yay -S neutron-bin` / `paru -S neutron-bin` (or `neutron-git`).
+> **Note:** `proton-neutron-bin` and `proton-neutron-git` are not yet published on the AUR while new AUR registrations are closed (tracked in [#1](https://github.com/romulof/neutron/issues/1)). Once published to AUR, they will be installable via `yay -S proton-neutron-bin` / `paru -S proton-neutron-bin` (or `proton-neutron-git`).
 
 ---
 
