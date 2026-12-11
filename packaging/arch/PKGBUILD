@@ -1,5 +1,5 @@
 # Maintainer: Rômulo Ruas <romulo.fernandes@gmail.com>
-pkgname=neutron
+pkgname=proton-neutron
 pkgver=2.1.0 # x-release-please-version
 pkgrel=1
 pkgdesc="Steam Proton compatibility tool and environment manager UI"
@@ -21,30 +21,30 @@ optdepends=(
   'steam: Steam client and Proton compatibility tool integration'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('f48e94f61878caf74a91d36f5bffd464f0b15813422d86db8779ec5c040f7a4d')
+sha256sums=('4bb374668965b24ba61df501f75d071dac8a57d61a8beb96fddd19b1455b2121')
 options=('!debug')
 
 prepare() {
-  cd "$pkgname-$pkgver"
+  cd "neutron-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
-  cd "$pkgname-$pkgver"
+  cd "neutron-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo build --frozen --release --all-features
 }
 
 check() {
-  cd "$pkgname-$pkgver"
+  cd "neutron-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo test --frozen --all-features
 }
 
 package() {
-  cd "$pkgname-$pkgver"
+  cd "neutron-$pkgver"
   make DESTDIR="$pkgdir" PREFIX=/usr install
 }

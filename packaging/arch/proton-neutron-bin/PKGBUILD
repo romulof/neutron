@@ -1,5 +1,5 @@
 # Maintainer: Rômulo Ruas <romulo.fernandes@gmail.com>
-pkgname=neutron-bin
+pkgname=proton-neutron-bin
 pkgver=2.1.0 # x-release-please-version
 pkgrel=1
 pkgdesc="Steam Proton compatibility tool and environment manager UI (prebuilt binary)"
@@ -19,11 +19,11 @@ optdepends=(
   'mangohud: MangoHud performance overlay support'
   'steam: Steam client and Proton compatibility tool integration'
 )
-provides=('neutron')
-conflicts=('neutron')
+provides=('proton-neutron')
+conflicts=('proton-neutron')
 options=('!debug' '!strip')
 source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/neutron-$pkgver-x86_64-linux-gnu.tar.gz")
-sha256sums=('87ef89b8433fb7acf831ab0851bc0d20aabbebe2b251ce40373439a5b2fa219e')
+sha256sums=('47ae2aa5df39efbcda9f39d07aa6954cb68559a3d49ed57baf7de2567921e598')
 
 package() {
   cp -a --no-preserve=ownership "$srcdir/usr" "$pkgdir/"

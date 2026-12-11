@@ -136,16 +136,16 @@ jobs:
           echo "builder ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
 
           mkdir -p /tmp/archbuild
-          git -c safe.directory="$PWD" archive --format=tar.gz --prefix="neutron-${PKG_VER}/" HEAD -o "/tmp/archbuild/neutron-${PKG_VER}.tar.gz"
+          git -c safe.directory="$PWD" archive --format=tar.gz --prefix="neutron-${PKG_VER}/" HEAD -o "/tmp/archbuild/proton-neutron-${PKG_VER}.tar.gz"
           cp packaging/arch/PKGBUILD /tmp/archbuild/PKGBUILD
           sed -i "s/^pkgver=.*/pkgver=${PKG_VER}/" /tmp/archbuild/PKGBUILD
           chown -R builder:builder /tmp/archbuild
 
           su - builder -c "cd /tmp/archbuild && makepkg -s --noconfirm --skipchecksums"
           mkdir -p dist-arch
-          find /tmp/archbuild -maxdepth 1 -name 'neutron-*.pkg.tar.zst' ! -name 'neutron-debug-*.pkg.tar.zst' -exec cp {} dist-arch/ \;
-          pkg_file="$(find dist-arch -maxdepth 1 -name 'neutron-*.pkg.tar.zst' -print -quit)"
-          cp "$pkg_file" "dist-arch/neutron-x86_64.pkg.tar.zst"
+          find /tmp/archbuild -maxdepth 1 -name 'proton-neutron-*.pkg.tar.zst' ! -name 'proton-neutron-debug-*.pkg.tar.zst' -exec cp {} dist-arch/ \;
+          pkg_file="$(find dist-arch -maxdepth 1 -name 'proton-neutron-*.pkg.tar.zst' -print -quit)"
+          cp "$pkg_file" "dist-arch/proton-neutron-x86_64.pkg.tar.zst"
           (cd dist-arch && for f in *.pkg.tar.zst; do sha256sum "$f" > "$f.sha256"; done)
 
       - name: Upload Arch artifacts

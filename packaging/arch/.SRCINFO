@@ -1,6 +1,6 @@
-pkgbase = neutron
+pkgbase = proton-neutron
 	pkgdesc = Steam Proton compatibility tool and environment manager UI
-	pkgver = 1.0.0
+	pkgver = 2.1.0
 	pkgrel = 1
 	url = https://github.com/romulof/neutron
 	arch = x86_64
@@ -17,7 +17,7 @@ pkgbase = neutron
 	optdepends = mangohud: MangoHud performance overlay support
 	optdepends = steam: Steam client and Proton compatibility tool integration
 	options = !debug
-	source = neutron-1.0.0.tar.gz::https://github.com/romulof/neutron/archive/refs/tags/v1.0.0.tar.gz
-	sha256sums = f48e94f61878caf74a91d36f5bffd464f0b15813422d86db8779ec5c040f7a4d
+	source = proton-neutron-2.1.0.tar.gz::https://github.com/romulof/neutron/archive/refs/tags/v2.1.0.tar.gz
+	sha256sums = 4bb374668965b24ba61df501f75d071dac8a57d61a8beb96fddd19b1455b2121
 
-pkgname = neutron
+pkgname = proton-neutron

@@ -68,8 +68,8 @@ jobs:
           useradd -m builder
           chown -R builder:builder "$GITHUB_WORKSPACE"
           su - builder -c "cd '$GITHUB_WORKSPACE/packaging/arch' && makepkg --printsrcinfo > /dev/null"
-          su - builder -c "cd '$GITHUB_WORKSPACE/packaging/arch/neutron-bin' && makepkg --printsrcinfo > /dev/null"
-          su - builder -c "cd '$GITHUB_WORKSPACE/packaging/arch/neutron-git' && diff -u .SRCINFO <(makepkg --printsrcinfo)"
+          su - builder -c "cd '$GITHUB_WORKSPACE/packaging/arch/proton-neutron-bin' && makepkg --printsrcinfo > /dev/null"
+          su - builder -c "cd '$GITHUB_WORKSPACE/packaging/arch/proton-neutron-git' && diff -u .SRCINFO <(makepkg --printsrcinfo)"
 
   conventional-pr:
     name: Conventional PR Title

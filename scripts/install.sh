@@ -83,7 +83,7 @@ download_and_verify() {
 }
 
 install_pacman() {
-  local pkg="neutron-x86_64.pkg.tar.zst"
+  local pkg="proton-neutron-x86_64.pkg.tar.zst"
   download_and_verify "$pkg"
   echo "==> Installing with pacman..."
   sudo pacman -U --needed "${TMPDIR}/${pkg}"

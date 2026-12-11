@@ -14,7 +14,7 @@
         },
         {
           "type": "generic",
-          "path": "packaging/arch/neutron-bin/PKGBUILD"
+          "path": "packaging/arch/proton-neutron-bin/PKGBUILD"
         }
       ]
     }

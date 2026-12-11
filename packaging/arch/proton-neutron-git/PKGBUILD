@@ -1,5 +1,5 @@
 # Maintainer: Rômulo Ruas <romulo.fernandes@gmail.com>
-pkgname=neutron-git
+pkgname=proton-neutron-git
 pkgver=1.0.0.r0.g0000000
 pkgrel=1
 pkgdesc="Steam Proton compatibility tool and environment manager UI"
@@ -20,8 +20,8 @@ optdepends=(
   'mangohud: MangoHud performance overlay support'
   'steam: Steam client and Proton compatibility tool integration'
 )
-provides=('neutron')
-conflicts=('neutron')
+provides=('proton-neutron')
+conflicts=('proton-neutron')
 source=("$pkgname::git+$url.git")
 sha256sums=('SKIP')
 options=('!debug')
