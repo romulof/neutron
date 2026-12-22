@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 via [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [2.1.1](https://github.com/romulof/neutron/compare/v2.1.0...v2.1.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **manager:** add symbolic atom window icon and polish sidebar ([71b4c5f](https://github.com/romulof/neutron/commit/71b4c5f9470fdef15f6ff39522e2ef9255bb0756))
+
 ## [2.1.0](https://github.com/romulof/neutron/compare/v2.0.0...v2.1.0) (2026-12-02)
 
 

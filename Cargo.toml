@@ -1,6 +1,6 @@
 [package]
 name = "neutron"
-version = "2.1.0"
+version = "2.1.1"
 description = "Steam Proton compatibility tool and environment manager UI"
 edition = "2024"
 license = "MIT"
