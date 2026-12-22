@@ -14,24 +14,38 @@ A fast, native **Rust + GTK4 / Libadwaita** application for managing per-game St
       <tr>
         <th align="center">Global Configuration</th>
         <th align="center">Per-Game Overrides &amp; Launch</th>
-        <th align="center">DLSS Overrides &amp; EnvVar Table</th>
       </tr>
     </thead>
     <tbody>
       <tr>
         <td align="center">
           <a href="docs/screenshots/manager-global.png" target="_blank" rel="noopener noreferrer">
-            <img src="docs/screenshots/manager-global.png" alt="Neutron Global Settings" width="280" />
+            <img src="docs/screenshots/manager-global.png" alt="Neutron Global Settings" width="360" />
           </a>
         </td>
         <td align="center">
           <a href="docs/screenshots/manager-game.png" target="_blank" rel="noopener noreferrer">
-            <img src="docs/screenshots/manager-game.png" alt="Neutron Per-Game Settings" width="280" />
+            <img src="docs/screenshots/manager-game.png" alt="Neutron Per-Game Settings" width="360" />
+          </a>
+        </td>
+      </tr>
+    </tbody>
+    <thead>
+      <tr>
+        <th align="center">DLSS Overrides</th>
+        <th align="center">Environment Variables Table</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td align="center">
+          <a href="docs/screenshots/manager-game-dlss.png" target="_blank" rel="noopener noreferrer">
+            <img src="docs/screenshots/manager-game-dlss.png" alt="Neutron DLSS Overrides" width="360" />
           </a>
         </td>
         <td align="center">
           <a href="docs/screenshots/manager-game-envvars.png" target="_blank" rel="noopener noreferrer">
-            <img src="docs/screenshots/manager-game-envvars.png" alt="Neutron Environment Variables Table" width="280" />
+            <img src="docs/screenshots/manager-game-envvars.png" alt="Neutron Environment Variables Table" width="360" />
           </a>
         </td>
       </tr>
