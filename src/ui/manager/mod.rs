@@ -80,6 +80,7 @@ impl ManagerWindow {
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("Neutron")
+            .icon_name("neutron-symbolic")
             .default_width(1024)
             .default_height(768)
             .build();
@@ -345,7 +346,7 @@ impl ManagerWindow {
 
             if cfg.id == "global" {
                 let img = gtk4::Image::from_icon_name("applications-system-symbolic");
-                img.set_pixel_size(24);
+                img.set_pixel_size(28);
                 row.add_prefix(&img);
             } else {
                 let mut loaded_icon = false;
@@ -360,10 +361,10 @@ impl ManagerWindow {
                 }
                 if !loaded_icon {
                     let img = gtk4::Image::from_icon_name("input-gaming-symbolic");
-                    img.set_pixel_size(24);
+                    img.set_pixel_size(28);
                     row.add_prefix(&img);
                 }
-                row.set_subtitle(&format!("App ID: {}", cfg.id));
+                row.set_subtitle(&format!("Steam App ID: {}", cfg.id));
             }
 
             let dirty_dot = gtk4::Label::builder()

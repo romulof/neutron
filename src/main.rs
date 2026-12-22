@@ -167,6 +167,7 @@ fn setup_icons() {
                 theme.add_search_path(exe_dir.join("../icons"));
                 theme.add_search_path(exe_dir.join("../share/icons"));
                 theme.add_search_path(exe_dir.join("../share/icons/hicolor/scalable/apps"));
+                theme.add_search_path(exe_dir.join("../share/icons/hicolor/symbolic/apps"));
             }
         }
     }
